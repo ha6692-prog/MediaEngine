@@ -1,5 +1,6 @@
 import express from "express";
 import { errorMiddleware } from "./middlewares/error.middleware.js";
+import userRouter from "./routes/user.routes.js";
 
 export const app = express();
 
@@ -10,6 +11,8 @@ app.get("/", (req, res) => {
         message: "Backend is running"
     });
 });
+
+app.use("/api/v1/users", userRouter);
 
 app.use(errorMiddleware);
 

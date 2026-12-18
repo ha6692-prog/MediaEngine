@@ -1,6 +1,7 @@
 import bcrypt from "bcrypt";
 import jwt from "jsonwebtoken";
 import mongoose from "mongoose";
+import { randomUUID } from "node:crypto";
 
 const isHttpUrl = (value) => {
     try {
@@ -46,12 +47,22 @@ const userSchema = new mongoose.Schema(
             }
         },
 
+        avatarPublicId: {
+            type: String,
+            trim: true
+        },
+
         coverImage: {
             type: String,
             validate: {
                 validator: isHttpUrl,
                 message: "Cover image must be a valid HTTP(S) URL"
             }
+        },
+
+        coverImagePublicId: {
+            type: String,
+            trim: true
         },
 
         watchHistory: [
@@ -109,7 +120,7 @@ userSchema.methods.generateRefreshToken = function () {
     }
 
     return jwt.sign(
-        { _id: this._id },
+        { _id: this._id, jti: randomUUID() },
         secret,
         { expiresIn: "7d" }
     );

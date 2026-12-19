@@ -1,5 +1,6 @@
 import "dotenv/config";
 
+import { connectRedis } from "./config/redis.js";
 import connectDB from "./db/index.js";
 import { app } from "./app.js";
 
@@ -29,6 +30,14 @@ const startServer = async () => {
             );
 
             process.exit(1);
+        });
+
+        // Redis is optional infrastructure and must not delay HTTP startup.
+        void connectRedis().catch((error) => {
+            console.error(
+                "Redis connection failed:",
+                error?.code || error?.name || "UnknownError"
+            );
         });
 
     } catch (error) {

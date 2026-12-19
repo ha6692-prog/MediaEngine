@@ -6,6 +6,8 @@
   "scripts": {
     "start": "node src/index.js",
     "dev": "node --watch src/index.js",
+    "test:cache": "node scripts/test-cache-service.js",
+    "test:redis": "node scripts/test-redis.js",
     "test": "echo \"Error: no test specified\" && exit 1"
   },
   "keywords": [],
@@ -20,6 +22,10 @@
     "jsonwebtoken": "^9.0.3",
     "mongoose": "^9.13.4",
     "mongoose-aggregate-paginate-v2": "^1.1.5",
-    "multer": "^2.5.0"
+    "multer": "^2.5.0",
+    "redis": "^5.12.5"
+  },
+  "devDependencies": {
+    "autocannon": "^9.0.0"
   }
 }

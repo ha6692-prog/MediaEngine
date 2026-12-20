@@ -4,9 +4,20 @@ import { Video } from "../models/video.model.js";
 import { ApiError } from "../utils/ApiError.js";
 import { ApiResponse } from "../utils/ApiResponse.js";
 import { asyncHandler } from "../utils/asyncHandler.js";
+import {
+    getCache,
+    getCacheVersion,
+    invalidateVideoCaches,
+    setCache
+} from "../services/cache.service.js";
+import {
+    VIDEO_LIST_CACHE_VERSION_KEY,
+    videoListCacheKey
+} from "../utils/cacheKeys.js";
 import { deleteFromCloudinary } from "../utils/cloudinary.js";
 
 const publicOwnerFields = "username fullName avatar";
+const VIDEO_LIST_CACHE_TTL_SECONDS = 30;
 const allowedSortFields = new Set([
     "createdAt",
     "duration",
@@ -146,9 +157,36 @@ export const getAllVideos = asyncHandler(async (req, res) => {
         [sortByParam]: sortType === "asc" || sortType === "1" ? 1 : -1,
         _id: -1
     };
+    const sortDirection = sort[sortByParam];
     const skip = (page - 1) * limit;
     if (!Number.isSafeInteger(skip)) {
         throw new ApiError(400, "Requested page is too large");
+    }
+
+    const cacheableDefaultFeed =
+        page === 1
+        && limit === 10
+        && !searchParam?.trim()
+        && sortByParam === "createdAt"
+        && sortDirection === -1
+        && userId === undefined;
+    let cacheKey = null;
+    if (cacheableDefaultFeed) {
+        const cacheVersion = await getCacheVersion(VIDEO_LIST_CACHE_VERSION_KEY);
+        if (cacheVersion !== null) {
+            cacheKey = videoListCacheKey(
+                { page, limit, sortBy: sortByParam, sortDirection },
+                cacheVersion
+            );
+
+            const cachedData = await getCache(cacheKey);
+            if (cachedData !== null) {
+                res.setHeader("X-Cache", "HIT");
+                return res.status(200).json(
+                    new ApiResponse(200, cachedData, "Videos retrieved successfully")
+                );
+            }
+        }
     }
 
     const [videos, totalVideos] = await Promise.all([
@@ -162,21 +200,30 @@ export const getAllVideos = asyncHandler(async (req, res) => {
     ]);
 
     const totalPages = Math.ceil(totalVideos / limit);
+    const responseData = {
+        videos,
+        pagination: {
+            page,
+            limit,
+            totalVideos,
+            totalPages,
+            hasNextPage: page < totalPages,
+            hasPreviousPage: page > 1 && totalPages > 0
+        }
+    };
+
+    const cacheStored = cacheKey !== null
+        && await setCache(
+            cacheKey,
+            responseData,
+            VIDEO_LIST_CACHE_TTL_SECONDS
+        );
+    res.setHeader("X-Cache", cacheStored ? "MISS" : "BYPASS");
 
     return res.status(200).json(
         new ApiResponse(
             200,
-            {
-                videos,
-                pagination: {
-                    page,
-                    limit,
-                    totalVideos,
-                    totalPages,
-                    hasNextPage: page < totalPages,
-                    hasPreviousPage: page > 1 && totalPages > 0
-                }
-            },
+            responseData,
             "Videos retrieved successfully"
         )
     );
@@ -187,6 +234,8 @@ export const getVideoById = asyncHandler(async (req, res) => {
     if (!isObjectId(videoId)) {
         throw new ApiError(400, "Invalid video ID");
     }
+
+    res.setHeader("X-Cache", "BYPASS");
 
     const video = await populatePublicOwner(
         Video.findOne({ _id: videoId, isPublished: true })
@@ -236,6 +285,8 @@ export const updateVideo = asyncHandler(async (req, res) => {
         throw new ApiError(404, "Video not found");
     }
 
+    await invalidateVideoCaches(videoId);
+
     return res.status(200).json(
         new ApiResponse(200, video, "Video updated successfully")
     );
@@ -255,6 +306,8 @@ export const deleteVideo = asyncHandler(async (req, res) => {
     if (!video) {
         throw new ApiError(404, "Video not found");
     }
+
+    await invalidateVideoCaches(videoId);
 
     const assets = [
         {
@@ -330,6 +383,8 @@ export const togglePublishStatus = asyncHandler(async (req, res) => {
     if (!video) {
         throw new ApiError(404, "Video not found");
     }
+
+    await invalidateVideoCaches(videoId);
 
     return res.status(200).json(
         new ApiResponse(200, video, "Video publication status updated")

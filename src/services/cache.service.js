@@ -22,7 +22,7 @@ const getCache = async (key) => {
     }
 };
 
-const setCache = async (key, value, ttlSeconds) => {
+const setCache = async (key, value, ttlSeconds = 30) => {
     if (!Number.isSafeInteger(ttlSeconds) || ttlSeconds < 1) {
         throw new RangeError("Cache TTL must be a positive integer");
     }
@@ -55,15 +55,23 @@ const deleteCache = async (key) => {
 };
 
 const getCacheVersion = async (key) => {
-    const version = await getCache(key);
-    if (version === null) return 0;
+    if (!isRedisReady()) return null;
 
-    if (!Number.isSafeInteger(version) || version < 0) {
-        console.warn("Invalid cache version; using version zero");
-        return 0;
+    try {
+        const data = await redisClient.get(key);
+        if (data === null) return 0;
+
+        const version = JSON.parse(data);
+        if (!Number.isSafeInteger(version) || version < 0) {
+            console.warn("Invalid cache version; bypassing cache");
+            return null;
+        }
+
+        return version;
+    } catch (error) {
+        console.error("Cache version read failed:", error.message);
+        return null;
     }
-
-    return version;
 };
 
 const incrementCacheVersion = async (key) => {

@@ -1,5 +1,7 @@
 import express from "express";
+import { RATE_LIMIT_POLICIES } from "./config/rateLimit.config.js";
 import { errorMiddleware } from "./middlewares/error.middleware.js";
+import { createRateLimiter } from "./middlewares/rateLimit.middleware.js";
 import userRouter from "./routes/user.routes.js";
 import videoRouter from "./routes/video.routes.js";
 import subscriptionRouter from "./routes/subscription.routes.js";
@@ -19,6 +21,11 @@ app.get("/", (req, res) => {
         message: "Backend is running"
     });
 });
+
+app.use(
+    "/api/v1",
+    createRateLimiter(RATE_LIMIT_POLICIES.api)
+);
 
 app.use("/api/v1/users", userRouter);
 app.use("/api/v1/videos", videoRouter);

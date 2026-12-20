@@ -6,6 +6,13 @@
   "scripts": {
     "start": "node src/index.js",
     "dev": "node --watch src/index.js",
+    "worker:video": "node src/workers/index.js",
+    "seed:benchmark": "node scripts/seed-benchmark.js",
+    "test:cache-integration": "node scripts/test-cache-integration.js",
+    "test:rate-limit": "node scripts/test-rate-limit-service.js",
+    "test:rate-limit-http": "node scripts/test-rate-limit-middleware.js",
+    "test:queue": "node scripts/test-queue.js",
+    "test:video-worker": "node scripts/test-video-worker.js",
     "test:cache": "node scripts/test-cache-service.js",
     "test:redis": "node scripts/test-redis.js",
     "test": "echo \"Error: no test specified\" && exit 1"
@@ -16,9 +23,11 @@
   "description": "",
   "dependencies": {
     "bcrypt": "^6.0.0",
+    "bullmq": "^6.9.0",
     "cloudinary": "^2.12.0",
     "dotenv": "^18.0.10",
     "express": "^5.3.0",
+    "ioredis": "^6.2.0",
     "jsonwebtoken": "^9.0.3",
     "mongoose": "^9.13.4",
     "mongoose-aggregate-paginate-v2": "^1.1.5",
@@ -26,6 +35,7 @@
     "redis": "^5.12.5"
   },
   "devDependencies": {
+    "@faker-js/faker": "^10.6.0",
     "autocannon": "^9.0.0"
   }
 }

@@ -8,16 +8,6 @@ import {
     FFPROBE_PATH
 } from "../config/ffmpeg.config.js";
 
-const activeProcesses = new Set();
-
-export const abortAllMediaProcesses = (signal = "SIGTERM") => {
-    for (const child of activeProcesses) {
-        if (child.exitCode === null && child.signalCode === null) {
-            child.kill(signal);
-        }
-    }
-};
-
 export class ProcessExecutionError extends Error {
     constructor(message, { code, exitCode, stdout = "", stderr = "", cause } = {}) {
         super(message, { cause });
@@ -131,7 +121,6 @@ const runProcess = (
                 windowsHide: true,
                 stdio: ["ignore", "pipe", "pipe"]
             });
-            activeProcesses.add(child);
         } catch (error) {
             fail(new ProcessExecutionError("Could not start media process", {
                 code: "PROCESS_SPAWN_ERROR",
@@ -191,7 +180,6 @@ const runProcess = (
             ));
         });
         child.once("close", async (exitCode) => {
-            activeProcesses.delete(child);
             await callbackChain;
             if (settled) return;
             clearTimers();

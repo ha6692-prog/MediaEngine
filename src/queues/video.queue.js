@@ -1,4 +1,7 @@
 import { Queue } from "bullmq";
+import { childLogger } from "../utils/logger.js";
+
+const queueLogger = childLogger({ component: "bullmq" });
 
 import {
     createQueueProducerConnection,
@@ -72,7 +75,10 @@ const initializeQueue = async (prefix) => {
             defaultJobOptions: VIDEO_QUEUE_DEFAULT_JOB_OPTIONS
         });
         queue.on("error", (error) => {
-            console.error("Video queue error:", error.message);
+            queueLogger.warn({
+                event: "video_queue_error",
+                errorCode: error?.code
+            }, "Video queue error");
         });
         queueResources = { queue, connection };
         await waitForQueueReady(queue);

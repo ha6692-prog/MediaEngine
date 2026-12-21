@@ -1,6 +1,9 @@
 import mongoose from "mongoose";
 
-import { Video } from "../models/video.model.js";
+import {
+    VIDEO_PROCESSING_STATUS,
+    Video
+} from "../models/video.model.js";
 import { ApiError } from "../utils/ApiError.js";
 import { ApiResponse } from "../utils/ApiResponse.js";
 import { asyncHandler } from "../utils/asyncHandler.js";
@@ -8,13 +11,22 @@ import {
     getCache,
     getCacheVersion,
     invalidateVideoCaches,
-    setCache
+    setCache,
+    getOrSetCache
 } from "../services/cache.service.js";
+import {
+    compoundBeforeCursor,
+    decodeCursor,
+    encodeCursor
+} from "../utils/cursorPagination.js";
 import {
     VIDEO_LIST_CACHE_VERSION_KEY,
     videoListCacheKey
 } from "../utils/cacheKeys.js";
-import { deleteFromCloudinary } from "../utils/cloudinary.js";
+import {
+    createAuthenticatedCloudinaryUrl,
+    deleteFromCloudinary
+} from "../utils/cloudinary.js";
 
 const publicOwnerFields = "username fullName avatar";
 const VIDEO_LIST_CACHE_TTL_SECONDS = 30;
@@ -90,6 +102,25 @@ const populatePublicOwner = (query) =>
         select: publicOwnerFields
     });
 
+const presentPublishedVideo = (video) => {
+    const response = { ...video };
+    if (video.videoFilePublicId) {
+        response.videoFile = createAuthenticatedCloudinaryUrl(
+            video.videoFilePublicId,
+            "video",
+            video.videoFileFormat || "mp4"
+        );
+    }
+    if (video.thumbnailPublicId) {
+        response.thumbnail = createAuthenticatedCloudinaryUrl(
+            video.thumbnailPublicId,
+            "image",
+            video.thumbnailFormat || "jpg"
+        );
+    }
+    return response;
+};
+
 export const getAllVideos = asyncHandler(async (req, res) => {
     const {
         page: pageParam = "1",
@@ -97,7 +128,8 @@ export const getAllVideos = asyncHandler(async (req, res) => {
         query: searchParam,
         sortBy: sortByParam = "createdAt",
         sortType: sortTypeParam = "desc",
-        userId
+        userId,
+        cursor: cursorParam
     } = req.query;
 
     const page = typeof pageParam === "string" && /^\d+$/.test(pageParam)
@@ -140,6 +172,9 @@ export const getAllVideos = asyncHandler(async (req, res) => {
     if (userId !== undefined && !isObjectId(userId)) {
         throw new ApiError(400, "userId must be a valid MongoDB ObjectId");
     }
+    if (cursorParam !== undefined && typeof cursorParam !== "string") {
+        throw new ApiError(400, "cursor must be a valid pagination cursor");
+    }
 
     const filter = { isPublished: true };
     if (searchParam?.trim()) {
@@ -152,12 +187,29 @@ export const getAllVideos = asyncHandler(async (req, res) => {
     if (userId) {
         filter.owner = new mongoose.Types.ObjectId(userId);
     }
-
     const sort = {
         [sortByParam]: sortType === "asc" || sortType === "1" ? 1 : -1,
         _id: -1
     };
     const sortDirection = sort[sortByParam];
+    let cursor = null;
+    if (cursorParam) {
+        cursor = decodeCursor(cursorParam);
+        if (
+            sortByParam !== "createdAt"
+            || sortDirection !== -1
+        ) {
+            throw new ApiError(
+                400,
+                "Cursor pagination requires createdAt descending sorting"
+            );
+        }
+        filter.$and = [
+            ...(filter.$and ?? []),
+            compoundBeforeCursor(cursor)
+        ];
+    }
+
     const skip = (page - 1) * limit;
     if (!Number.isSafeInteger(skip)) {
         throw new ApiError(400, "Requested page is too large");
@@ -166,59 +218,118 @@ export const getAllVideos = asyncHandler(async (req, res) => {
     const cacheableDefaultFeed =
         page === 1
         && limit === 10
+        && !cursorParam
         && !searchParam?.trim()
         && sortByParam === "createdAt"
         && sortDirection === -1
         && userId === undefined;
     let cacheKey = null;
-    if (cacheableDefaultFeed) {
+    let responseData;
+
+    if (cursorParam) {
+        const rows = await populatePublicOwner(
+            Video.find(filter)
+                .select(
+                    "_id title description videoFile videoFilePublicId " +
+                    "videoFileFormat thumbnail thumbnailPublicId thumbnailFormat " +
+                    "duration views isPublished owner createdAt"
+                )
+                .sort({ createdAt: -1, _id: -1 })
+                .limit(limit + 1)
+        ).lean().exec();
+        const hasNextPage = rows.length > limit;
+        const videos = rows.slice(0, limit);
+        const nextCursor = hasNextPage
+            ? encodeCursor({
+                createdAt: videos.at(-1).createdAt,
+                _id: videos.at(-1)._id
+            })
+            : null;
+        responseData = {
+            videos: videos.map(presentPublishedVideo),
+            pagination: {
+                limit,
+                mode: "cursor",
+                hasNextPage,
+                nextCursor
+            }
+        };
+        res.setHeader("X-Cache", "BYPASS");
+    } else if (cacheableDefaultFeed) {
         const cacheVersion = await getCacheVersion(VIDEO_LIST_CACHE_VERSION_KEY);
         if (cacheVersion !== null) {
             cacheKey = videoListCacheKey(
                 { page, limit, sortBy: sortByParam, sortDirection },
                 cacheVersion
             );
-
-            const cachedData = await getCache(cacheKey);
-            if (cachedData !== null) {
-                res.setHeader("X-Cache", "HIT");
-                return res.status(200).json(
-                    new ApiResponse(200, cachedData, "Videos retrieved successfully")
-                );
-            }
+            const cached = await getOrSetCache(
+                cacheKey,
+                async () => {
+                    const [videos, totalVideos] = await Promise.all([
+                        populatePublicOwner(
+                            Video.find(filter)
+                                .select(
+                                    "_id title description videoFile videoFilePublicId " +
+                                    "videoFileFormat thumbnail thumbnailPublicId thumbnailFormat " +
+                                    "duration views isPublished owner createdAt"
+                                )
+                                .sort(sort)
+                                .limit(limit)
+                        ).lean().exec(),
+                        Video.countDocuments(filter).exec()
+                    ]);
+                    const totalPages = Math.ceil(totalVideos / limit);
+                    return {
+                        videos: videos.map(presentPublishedVideo),
+                        pagination: {
+                            page,
+                            limit,
+                            totalVideos,
+                            totalPages,
+                            hasNextPage: page < totalPages,
+                            hasPreviousPage: page > 1 && totalPages > 0
+                        }
+                    };
+                },
+                VIDEO_LIST_CACHE_TTL_SECONDS
+            );
+            responseData = cached.value;
+            res.setHeader(
+                "X-Cache",
+                cached.cacheStatus === "HIT" ? "HIT" : "MISS"
+            );
         }
     }
 
-    const [videos, totalVideos] = await Promise.all([
-        populatePublicOwner(
-            Video.find(filter)
-                .sort(sort)
-                .skip(skip)
-                .limit(limit)
-        ).lean().exec(),
-        Video.countDocuments(filter).exec()
-    ]);
-
-    const totalPages = Math.ceil(totalVideos / limit);
-    const responseData = {
-        videos,
-        pagination: {
-            page,
-            limit,
-            totalVideos,
-            totalPages,
-            hasNextPage: page < totalPages,
-            hasPreviousPage: page > 1 && totalPages > 0
-        }
-    };
-
-    const cacheStored = cacheKey !== null
-        && await setCache(
-            cacheKey,
-            responseData,
-            VIDEO_LIST_CACHE_TTL_SECONDS
-        );
-    res.setHeader("X-Cache", cacheStored ? "MISS" : "BYPASS");
+    if (!responseData) {
+        const [videos, totalVideos] = await Promise.all([
+            populatePublicOwner(
+                Video.find(filter)
+                    .select(
+                        "_id title description videoFile videoFilePublicId " +
+                        "videoFileFormat thumbnail thumbnailPublicId thumbnailFormat " +
+                        "duration views isPublished owner createdAt"
+                    )
+                    .sort(sort)
+                    .skip(skip)
+                    .limit(limit)
+            ).lean().exec(),
+            Video.countDocuments(filter).exec()
+        ]);
+        const totalPages = Math.ceil(totalVideos / limit);
+        responseData = {
+            videos: videos.map(presentPublishedVideo),
+            pagination: {
+                page,
+                limit,
+                totalVideos,
+                totalPages,
+                hasNextPage: page < totalPages,
+                hasPreviousPage: page > 1 && totalPages > 0
+            }
+        };
+        res.setHeader("X-Cache", "BYPASS");
+    }
 
     return res.status(200).json(
         new ApiResponse(
@@ -246,7 +357,11 @@ export const getVideoById = asyncHandler(async (req, res) => {
     }
 
     return res.status(200).json(
-        new ApiResponse(200, video, "Video retrieved successfully")
+        new ApiResponse(
+            200,
+            presentPublishedVideo(video),
+            "Video retrieved successfully"
+        )
     );
 });
 
@@ -301,7 +416,10 @@ export const deleteVideo = asyncHandler(async (req, res) => {
     const video = await Video.findOneAndDelete({
         _id: videoId,
         owner: req.user._id
-    }).lean().exec();
+    })
+        .select("+sourceVideoPublicId +videoVariants +hlsStorageId")
+        .lean()
+        .exec();
 
     if (!video) {
         throw new ApiError(404, "Video not found");
@@ -311,32 +429,71 @@ export const deleteVideo = asyncHandler(async (req, res) => {
 
     const assets = [
         {
+            name: "source video",
+            publicId: video.sourceVideoPublicId,
+            resourceType: "video",
+            accessMode: "authenticated"
+        },
+        {
             name: "video",
             publicId: video.videoFilePublicId
                 || getCloudinaryPublicId(video.videoFile, "video"),
-            resourceType: "video"
+            resourceType: "video",
+            accessMode: video.videoFilePublicId ? "authenticated" : "upload"
         },
         {
             name: "thumbnail",
             publicId: video.thumbnailPublicId
                 || getCloudinaryPublicId(video.thumbnail, "image"),
-            resourceType: "image"
-        }
+            resourceType: "image",
+            accessMode: video.thumbnailPublicId ? "authenticated" : "upload"
+        },
+        ...(video.videoVariants ?? []).map((variant) => ({
+            name: `${variant.resolution} video variant`,
+            publicId: variant.storageId,
+            resourceType: "video",
+            accessMode: "authenticated"
+        }))
+    ];
+
+    const uniqueAssets = [
+        ...new Map(
+            assets
+                .filter((asset) => asset.publicId)
+                .map((asset) => [
+                    `${asset.resourceType}:${asset.publicId}`,
+                    asset
+                ])
+        ).values()
     ];
 
     const cleanupResults = await Promise.allSettled(
-        assets.map((asset) =>
-            asset.publicId
-                ? deleteFromCloudinary(asset.publicId, asset.resourceType)
-                : Promise.reject(new Error(`${asset.name} public ID is unavailable`))
+        uniqueAssets.map((asset) =>
+            deleteFromCloudinary(asset.publicId, asset.resourceType, {
+                accessMode: asset.accessMode
+            })
         )
     );
 
     const failedCleanup = cleanupResults.flatMap((result, index) => {
         const successfulDeletion =
             result.status === "fulfilled" && result.value?.result === "ok";
-        return successfulDeletion ? [] : [assets[index].name];
+        return successfulDeletion ? [] : [uniqueAssets[index].name];
     });
+
+    if (video.hlsStorageId) {
+        try {
+            const { deleteLocalHls } =
+                await import("../services/hlsStorage.service.js");
+            await deleteLocalHls(video.hlsStorageId);
+        } catch (error) {
+            console.error(
+                "HLS cleanup failed after video deletion:",
+                error?.code || error?.name || "UnknownError"
+            );
+            failedCleanup.push("HLS playlists and segments");
+        }
+    }
 
     if (failedCleanup.length > 0) {
         console.error(
@@ -372,16 +529,46 @@ export const togglePublishStatus = asyncHandler(async (req, res) => {
         throw new ApiError(400, "isPublished must be an explicit boolean");
     }
 
+    const existing = await Video.findOne({
+        _id: videoId,
+        owner: req.user._id
+    })
+        .select("+processingStatus +processingVersion")
+        .lean()
+        .exec();
+
+    if (!existing) {
+        throw new ApiError(404, "Video not found");
+    }
+    const processingVersion = Number.isSafeInteger(existing.processingVersion)
+        ? existing.processingVersion
+        : 0;
+    if (
+        body.isPublished
+        && processingVersion > 0
+        && ![
+            VIDEO_PROCESSING_STATUS.READY,
+            VIDEO_PROCESSING_STATUS.SIMULATED
+        ].includes(existing.processingStatus)
+    ) {
+        throw new ApiError(409, "Video must finish processing before publication");
+    }
+
     const video = await populatePublicOwner(
         Video.findOneAndUpdate(
-            { _id: videoId, owner: req.user._id },
+            {
+                _id: videoId,
+                owner: req.user._id,
+                ...(existing.processingVersion === undefined
+                    ? { processingVersion: { $exists: false } }
+                    : { processingVersion })
+            },
             { $set: { isPublished: body.isPublished } },
-            { new: true, runValidators: true }
+            { returnDocument: "after", runValidators: true }
         )
     ).lean().exec();
-
     if (!video) {
-        throw new ApiError(404, "Video not found");
+        throw new ApiError(409, "Video processing state changed; try again");
     }
 
     await invalidateVideoCaches(videoId);

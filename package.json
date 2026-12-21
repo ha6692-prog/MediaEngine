@@ -22,6 +22,7 @@
     "test:db-cursors": "node scripts/test-db-cursors.js",
     "test:security": "node scripts/test-security.js",
     "test:observability": "node scripts/test-observability.js",
+    "test:fault-tolerance": "node scripts/test-fault-tolerance.js",
     "test:ffmpeg": "node scripts/test-ffmpeg.js",
     "test:cache": "node scripts/test-cache-service.js",
     "test:redis": "node scripts/test-redis.js",

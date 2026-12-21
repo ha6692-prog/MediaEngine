@@ -2,6 +2,11 @@ import bcrypt from "bcrypt";
 import jwt from "jsonwebtoken";
 import mongoose from "mongoose";
 import { randomUUID } from "node:crypto";
+import { createHash } from "node:crypto";
+import {
+    JWT_AUDIENCE,
+    JWT_ISSUER
+} from "../config/security.config.js";
 
 const isHttpUrl = (value) => {
     try {
@@ -81,6 +86,18 @@ const userSchema = new mongoose.Schema(
         refreshToken: {
             type: String,
             select: false
+        },
+
+        refreshTokenHash: {
+            type: String,
+            select: false
+        },
+
+        tokenVersion: {
+            type: Number,
+            default: 0,
+            min: 0,
+            select: false
         }
     },
     {
@@ -107,9 +124,15 @@ userSchema.methods.generateAccessToken = function () {
     }
 
     return jwt.sign(
-        { _id: this._id },
+        { _id: this._id, tokenVersion: this.tokenVersion ?? 0 },
         secret,
-        { expiresIn: "15m" }
+        {
+            expiresIn: process.env.ACCESS_TOKEN_EXPIRY || "15m",
+            ...(JWT_ISSUER ? { issuer: JWT_ISSUER } : {}),
+            ...(JWT_AUDIENCE ? { audience: JWT_AUDIENCE } : {}),
+            algorithm: "HS256",
+            jwtid: randomUUID()
+        }
     );
 };
 
@@ -120,9 +143,14 @@ userSchema.methods.generateRefreshToken = function () {
     }
 
     return jwt.sign(
-        { _id: this._id, jti: randomUUID() },
+        { _id: this._id, tokenVersion: this.tokenVersion ?? 0, jti: randomUUID() },
         secret,
-        { expiresIn: "7d" }
+        {
+            expiresIn: process.env.REFRESH_TOKEN_EXPIRY || "7d",
+            ...(JWT_ISSUER ? { issuer: JWT_ISSUER } : {}),
+            ...(JWT_AUDIENCE ? { audience: JWT_AUDIENCE } : {}),
+            algorithm: "HS256"
+        }
     );
 };
 

@@ -44,7 +44,15 @@ const closeQueueResources = async ({ queue, connection }, force = false) => {
 
     if (queue) {
         try {
-            await queue.close();
+            await Promise.race([
+                queue.close(),
+                new Promise((_, reject) =>
+                    setTimeout(
+                        () => reject(new Error("BullMQ queue close timed out")),
+                        5_000
+                    )
+                )
+            ]);
         } catch (error) {
             errors.push(error);
         }

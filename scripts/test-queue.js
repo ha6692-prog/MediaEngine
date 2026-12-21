@@ -4,6 +4,7 @@ import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 
 const runId = randomUUID();
+const TEST_DATABASE_NAME = "mediaengine_stage20_queue_tests";
 const results = [];
 const sleep = (milliseconds) =>
     new Promise((resolve) => setTimeout(resolve, milliseconds));
@@ -36,7 +37,7 @@ const main = async () => {
     const previousDatabaseName = process.env.MONGODB_DB_NAME;
     process.env.QUEUE_ENABLED = "true";
     process.env.VIDEO_WORKER_CONCURRENCY = "2";
-    process.env.MONGODB_DB_NAME = "videotube_benchmark";
+    process.env.MONGODB_DB_NAME = TEST_DATABASE_NAME;
 
     let Queue;
     let QueueEvents;
@@ -65,7 +66,7 @@ const main = async () => {
         assert.equal(queueConfig.QUEUE_ENABLED, true);
         assert.match(
             queueConfig.QUEUE_PREFIX,
-            /^mediaengine:videotube_benchmark:bullmq$/
+            new RegExp(`^mediaengine:${TEST_DATABASE_NAME}:bullmq$`)
         );
 
         testPrefix = `${queueConfig.QUEUE_PREFIX}:test-${runId}`;

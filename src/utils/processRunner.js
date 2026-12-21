@@ -19,6 +19,16 @@ export class ProcessExecutionError extends Error {
     }
 }
 
+const activeProcesses = new Set();
+
+export const abortActiveProcesses = () => {
+    for (const child of activeProcesses) {
+        if (child.exitCode === null && child.signalCode === null) {
+            child.kill();
+        }
+    }
+};
+
 const runProcess = (
     executable,
     args,
@@ -121,6 +131,7 @@ const runProcess = (
                 windowsHide: true,
                 stdio: ["ignore", "pipe", "pipe"]
             });
+            activeProcesses.add(child);
         } catch (error) {
             fail(new ProcessExecutionError("Could not start media process", {
                 code: "PROCESS_SPAWN_ERROR",
@@ -169,6 +180,7 @@ const runProcess = (
         child.stdout.on("data", capture("stdout"));
         child.stderr.on("data", capture("stderr"));
         child.once("error", (error) => {
+            activeProcesses.delete(child);
             fail(new ProcessExecutionError(
                 `Could not run media process: ${error.message}`,
                 {
@@ -180,6 +192,7 @@ const runProcess = (
             ));
         });
         child.once("close", async (exitCode) => {
+            activeProcesses.delete(child);
             await callbackChain;
             if (settled) return;
             clearTimers();

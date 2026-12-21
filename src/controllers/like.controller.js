@@ -8,6 +8,10 @@ import { Video } from "../models/video.model.js";
 import { ApiError } from "../utils/ApiError.js";
 import { ApiResponse } from "../utils/ApiResponse.js";
 import { asyncHandler } from "../utils/asyncHandler.js";
+import {
+    decodeCursor,
+    encodeCursor
+} from "../utils/cursorPagination.js";
 
 const maximumPageSize = 100;
 
@@ -145,6 +149,83 @@ export const getLikedVideos = asyncHandler(async (req, res) => {
         { $unwind: "$video" },
         { $match: { "video.isPublished": true } }
     ];
+
+    if (req.query.cursor !== undefined) {
+        const cursor = decodeCursor(req.query.cursor);
+        const rows = await Like.aggregate([
+            ...basePipeline.slice(0, 1),
+            {
+                $match: {
+                    $or: [
+                        { createdAt: { $lt: cursor.createdAt } },
+                        { createdAt: cursor.createdAt, _id: { $lt: cursor._id } }
+                    ]
+                }
+            },
+            ...basePipeline.slice(1),
+            { $sort: { createdAt: -1, _id: -1 } },
+            { $limit: limit + 1 },
+            {
+                $lookup: {
+                    from: User.collection.name,
+                    localField: "video.owner",
+                    foreignField: "_id",
+                    as: "owner"
+                }
+            },
+            {
+                $unwind: {
+                    path: "$owner",
+                    preserveNullAndEmptyArrays: true
+                }
+            },
+            {
+                $project: {
+                    _id: 1,
+                    createdAt: 1,
+                    video: {
+                        _id: "$video._id",
+                        videoFile: "$video.videoFile",
+                        thumbnail: "$video.thumbnail",
+                        title: "$video.title",
+                        description: "$video.description",
+                        duration: "$video.duration",
+                        views: "$video.views",
+                        createdAt: "$video.createdAt",
+                        owner: {
+                            _id: "$owner._id",
+                            username: "$owner.username",
+                            fullName: "$owner.fullName",
+                            avatar: "$owner.avatar"
+                        }
+                    }
+                }
+            }
+        ]).exec();
+        const hasNextPage = rows.length > limit;
+        const videos = rows.slice(0, limit);
+        const nextCursor = hasNextPage
+            ? encodeCursor({
+                createdAt: videos.at(-1).createdAt,
+                _id: videos.at(-1)._id
+            })
+            : null;
+        return res.status(200).json(
+            new ApiResponse(
+                200,
+                {
+                    videos,
+                    pagination: {
+                        limit,
+                        mode: "cursor",
+                        hasNextPage,
+                        nextCursor
+                    }
+                },
+                "Liked videos retrieved successfully"
+            )
+        );
+    }
 
     const [likedVideos, countResult] = await Promise.all([
         Like.aggregate([

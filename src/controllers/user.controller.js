@@ -1,4 +1,5 @@
-import { unlink } from "node:fs/promises";
+import { readFile, unlink } from "node:fs/promises";
+import { createHash } from "node:crypto";
 import jwt from "jsonwebtoken";
 import mongoose from "mongoose";
 
@@ -10,6 +11,10 @@ import {
     deleteFromCloudinary,
     uploadOnCloudinary
 } from "../utils/cloudinary.js";
+import {
+    JWT_AUDIENCE,
+    JWT_ISSUER
+} from "../config/security.config.js";
 
 const emailPattern = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 const usernamePattern = /^[a-z0-9_]{3,30}$/;
@@ -19,6 +24,8 @@ export const accessTokenCookieOptions = {
     httpOnly: true,
     secure: process.env.NODE_ENV === "production",
     sameSite: "strict",
+    path: "/",
+    ...(process.env.COOKIE_DOMAIN ? { domain: process.env.COOKIE_DOMAIN } : {}),
     maxAge: 15 * 60 * 1000
 };
 
@@ -26,6 +33,8 @@ export const refreshTokenCookieOptions = {
     httpOnly: true,
     secure: process.env.NODE_ENV === "production",
     sameSite: "strict",
+    path: "/",
+    ...(process.env.COOKIE_DOMAIN ? { domain: process.env.COOKIE_DOMAIN } : {}),
     maxAge: 7 * 24 * 60 * 60 * 1000
 };
 
@@ -33,12 +42,17 @@ const clearAuthCookies = (res) => {
     const clearOptions = {
         httpOnly: true,
         secure: process.env.NODE_ENV === "production",
-        sameSite: "strict"
+        sameSite: "strict",
+        path: "/",
+        ...(process.env.COOKIE_DOMAIN ? { domain: process.env.COOKIE_DOMAIN } : {})
     };
 
     res.clearCookie("accessToken", clearOptions);
     res.clearCookie("refreshToken", clearOptions);
 };
+
+const hashRefreshToken = (token) =>
+    createHash("sha256").update(token).digest("hex");
 
 const setAuthCookies = (res, accessToken, refreshToken) => {
     res.cookie("accessToken", accessToken, accessTokenCookieOptions);
@@ -81,6 +95,27 @@ const isValidPassword = (password) =>
     && Array.from(password).length >= 8
     && Buffer.byteLength(password, "utf8") <= 72;
 
+const validateImageSignature = async (filePath) => {
+    const signature = await readFile(filePath);
+    const isJpeg =
+        signature.length >= 3
+        && signature[0] === 0xff
+        && signature[1] === 0xd8
+        && signature[2] === 0xff;
+    const isPng =
+        signature.length >= 8
+        && signature.subarray(0, 8).equals(
+            Buffer.from([137,80,78,71,13,10,26,10])
+        );
+    const isWebp =
+        signature.length >= 12
+        && signature.subarray(0, 4).toString("ascii") === "RIFF"
+        && signature.subarray(8, 12).toString("ascii") === "WEBP";
+    if (!isJpeg && !isPng && !isWebp) {
+        throw new ApiError(400, "Uploaded file is not a valid image");
+    }
+};
+
 const rollbackCloudinaryUpload = async (publicId) => {
     try {
         await deleteFromCloudinary(publicId, "image");
@@ -96,6 +131,12 @@ const replaceUserImage = async ({ req, urlField, publicIdField }) => {
     const file = req.file;
     if (!file?.path) {
         throw new ApiError(400, "An image file is required");
+    }
+    try {
+        await validateImageSignature(file.path);
+    } catch (error) {
+        await unlink(file.path).catch(() => {});
+        throw error;
     }
 
     const uploadedImage = await uploadOnCloudinary(file.path);
@@ -204,6 +245,10 @@ export const registerUser = asyncHandler(async (req, res) => {
 
         if (!avatarFilePath) {
             throw new ApiError(400, "An avatar image is required");
+        }
+        await validateImageSignature(avatarFilePath);
+        if (coverImageFilePath) {
+            await validateImageSignature(coverImageFilePath);
         }
 
         const existingUser = await User.findOne({
@@ -361,7 +406,7 @@ export const changeCurrentPassword = asyncHandler(async (req, res) => {
     }
 
     const user = await User.findById(req.user._id)
-        .select("+password +refreshToken");
+        .select("+password +refreshToken +tokenVersion");
 
     if (!user || !await user.isPasswordCorrect(oldPassword)) {
         throw new ApiError(400, "Old password is incorrect");
@@ -369,6 +414,8 @@ export const changeCurrentPassword = asyncHandler(async (req, res) => {
 
     user.password = newPassword;
     user.refreshToken = undefined;
+    user.refreshTokenHash = undefined;
+    user.tokenVersion = (user.tokenVersion ?? 0) + 1;
     await user.save();
 
     clearAuthCookies(res);
@@ -507,7 +554,7 @@ export const loginUser = asyncHandler(async (req, res) => {
             ...(normalizedEmail ? [{ email: normalizedEmail }] : []),
             ...(normalizedUsername ? [{ username: normalizedUsername }] : [])
         ]
-    }).select("+password");
+    }).select("+password +tokenVersion");
 
     if (!user) {
         throw new ApiError(401, "Invalid credentials");
@@ -522,7 +569,12 @@ export const loginUser = asyncHandler(async (req, res) => {
 
     await User.findByIdAndUpdate(
         user._id,
-        { $set: { refreshToken } },
+        {
+            $set: {
+                refreshTokenHash: hashRefreshToken(refreshToken)
+            },
+            $unset: { refreshToken: 1 }
+        },
         { runValidators: true }
     );
 
@@ -551,7 +603,10 @@ export const logoutUser = asyncHandler(async (req, res) => {
 
     await User.findByIdAndUpdate(
         req.user._id,
-        { $unset: { refreshToken: 1 } },
+        {
+            $unset: { refreshToken: 1, refreshTokenHash: 1 },
+            $inc: { tokenVersion: 1 }
+        },
         { runValidators: true }
     );
 
@@ -580,7 +635,9 @@ export const refreshAccessToken = asyncHandler(async (req, res) => {
     let decoded;
     try {
         decoded = jwt.verify(incomingRefreshToken, secret, {
-            algorithms: ["HS256"]
+            algorithms: ["HS256"],
+            ...(JWT_ISSUER ? { issuer: JWT_ISSUER } : {}),
+            ...(JWT_AUDIENCE ? { audience: JWT_AUDIENCE } : {})
         });
     } catch (error) {
         if (error?.name === "TokenExpiredError") {
@@ -598,9 +655,31 @@ export const refreshAccessToken = asyncHandler(async (req, res) => {
         throw new ApiError(401, "Invalid refresh token payload");
     }
 
-    const existingUser = await User.findById(decoded._id);
+    const existingUser = await User.findById(decoded._id)
+        .select("+refreshTokenHash +refreshToken +tokenVersion");
     if (!existingUser) {
         throw new ApiError(401, "Refresh token user no longer exists");
+    }
+    if (
+        typeof decoded.tokenVersion !== "number"
+        || decoded.tokenVersion !== (existingUser.tokenVersion ?? 0)
+    ) {
+        throw new ApiError(401, "Refresh token has been revoked");
+    }
+
+    const incomingHash = hashRefreshToken(incomingRefreshToken);
+    if (existingUser.refreshTokenHash !== incomingHash) {
+        await User.updateOne(
+            { _id: decoded._id },
+            {
+                $unset: { refreshTokenHash: 1, refreshToken: 1 },
+                $inc: { tokenVersion: 1 }
+            }
+        ).exec();
+        throw new ApiError(
+            401,
+            "Refresh token replay detected; authentication has been revoked"
+        );
     }
 
     const accessToken = existingUser.generateAccessToken();
@@ -609,10 +688,12 @@ export const refreshAccessToken = asyncHandler(async (req, res) => {
     const rotatedUser = await User.findOneAndUpdate(
         {
             _id: decoded._id,
-            refreshToken: incomingRefreshToken
+            refreshTokenHash: incomingHash,
+            tokenVersion: decoded.tokenVersion
         },
         {
-            $set: { refreshToken: newRefreshToken }
+            $set: { refreshTokenHash: hashRefreshToken(newRefreshToken) },
+            $unset: { refreshToken: 1 }
         },
         {
             new: true,

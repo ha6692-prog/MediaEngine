@@ -57,7 +57,10 @@ const shutdown = (signal) => {
                 errors.push(error);
             }
             try {
-                await mongoose.disconnect();
+                await Promise.race([
+                    mongoose.disconnect(),
+                    new Promise((resolve) => setTimeout(resolve, 5_000))
+                ]);
             } catch (error) {
                 errors.push(error);
             }

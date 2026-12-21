@@ -9,3 +9,4 @@ public/temp/*
 
 *.log
 test-image.png
+storage/hls/

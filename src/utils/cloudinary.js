@@ -9,15 +9,22 @@ cloudinary.config({
     api_secret: process.env.CLOUDINARY_API_SECRET
 });
 
-export const uploadOnCloudinary = async (localFilePath) => {
+export const uploadOnCloudinary = async (
+    localFilePath,
+    { accessMode = "upload" } = {}
+) => {
     if (typeof localFilePath !== "string" || !localFilePath.trim()) {
         throw new ApiError(400, "A temporary file path is required");
+    }
+    if (!["upload", "authenticated"].includes(accessMode)) {
+        throw new TypeError("Cloudinary access mode is unsupported");
     }
 
     try {
         // Auto-detect the resource type so images and videos are supported.
         return await cloudinary.uploader.upload(localFilePath, {
-            resource_type: "auto"
+            resource_type: "auto",
+            type: accessMode
         });
     } catch (error) {
         // Log only the error category so credentials or request details aren't exposed.
@@ -36,19 +43,49 @@ export const uploadOnCloudinary = async (localFilePath) => {
     }
 };
 
-export const deleteFromCloudinary = async (publicId, resourceType) => {
+export const createAuthenticatedCloudinaryUrl = (
+    publicId,
+    resourceType,
+    format
+) => {
+    if (
+        typeof publicId !== "string"
+        || !publicId.trim()
+        || !["image", "video"].includes(resourceType)
+        || typeof format !== "string"
+        || !/^[a-z\d]{2,8}$/i.test(format)
+    ) {
+        throw new ApiError(400, "A valid stored media identifier is required");
+    }
+
+    return cloudinary.url(publicId, {
+        resource_type: resourceType,
+        type: "authenticated",
+        format,
+        secure: true,
+        sign_url: true
+    });
+};
+
+export const deleteFromCloudinary = async (
+    publicId,
+    resourceType,
+    { accessMode = "upload" } = {}
+) => {
     if (
         typeof publicId !== "string" ||
         !publicId.trim() ||
         typeof resourceType !== "string" ||
-        !resourceType.trim()
+        !resourceType.trim() ||
+        !["upload", "authenticated"].includes(accessMode)
     ) {
         throw new ApiError(400, "A Cloudinary public ID and resource type are required");
     }
 
     try {
         return await cloudinary.uploader.destroy(publicId, {
-            resource_type: resourceType
+            resource_type: resourceType,
+            type: accessMode
         });
     } catch (error) {
         console.error(

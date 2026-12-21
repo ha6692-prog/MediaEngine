@@ -26,6 +26,7 @@ import {
 } from "../services/videoMediaProcessing.service.js";
 import { validateVideoJobData } from "../services/videoJob.service.js";
 import { childLogger } from "../utils/logger.js";
+import { abortActiveProcesses } from "../utils/processRunner.js";
 import {
     recordQueueJobEvent,
     recordVideoProcessing,
@@ -33,6 +34,7 @@ import {
 } from "../utils/metrics.js";
 
 const workerConnections = new WeakMap();
+const activeProcessingControllers = new Set();
 
 export const processVideoJob = async (
     job,
@@ -83,6 +85,7 @@ export const processVideoJob = async (
 
     try {
         const processingController = new AbortController();
+        activeProcessingControllers.add(processingController);
         const abortForExternalSignal = () => processingController.abort();
         if (signal?.aborted) {
             processingController.abort();
@@ -132,6 +135,7 @@ export const processVideoJob = async (
             }
         } finally {
             clearInterval(heartbeat);
+            activeProcessingControllers.delete(processingController);
             signal?.removeEventListener("abort", abortForExternalSignal);
             if (heartbeatPromise) await heartbeatPromise;
         }
@@ -310,8 +314,20 @@ export const closeVideoWorker = async (worker) => {
 
     const connection = workerConnections.get(worker);
     const errors = [];
+    for (const controller of activeProcessingControllers) {
+        controller.abort();
+    }
+    abortActiveProcesses();
     try {
-        await worker.close();
+        await Promise.race([
+            worker.close(),
+            new Promise((_, reject) =>
+                setTimeout(
+                    () => reject(new Error("BullMQ worker shutdown timed out")),
+                    15_000
+                )
+            )
+        ]);
     } catch (error) {
         errors.push(error);
     }

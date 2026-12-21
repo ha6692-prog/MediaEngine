@@ -26,5 +26,19 @@ export const RATE_LIMIT_POLICIES = Object.freeze({
         900,
         "user",
         "closed"
+    ),
+    videoUpload: createPolicy(
+        "video-upload",
+        3,
+        3_600,
+        "user",
+        "closed"
+    ),
+    processingRetry: createPolicy(
+        "processing-retry",
+        5,
+        900,
+        "user",
+        "closed"
     )
 });

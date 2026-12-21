@@ -6,6 +6,11 @@ import { Video } from "../models/video.model.js";
 import { ApiError } from "../utils/ApiError.js";
 import { ApiResponse } from "../utils/ApiResponse.js";
 import { asyncHandler } from "../utils/asyncHandler.js";
+import {
+    compoundBeforeCursor,
+    decodeCursor,
+    encodeCursor
+} from "../utils/cursorPagination.js";
 
 const publicOwnerFields = "username fullName avatar";
 const maximumPageSize = 100;
@@ -97,6 +102,42 @@ export const getVideoComments = asyncHandler(async (req, res) => {
 
     const { page, limit, skip } = parsePagination(req.query);
     const filter = { video: videoObjectId };
+    if (req.query.cursor !== undefined) {
+        if (typeof req.query.cursor !== "string") {
+            throw new ApiError(400, "cursor must be a valid pagination cursor");
+        }
+        const cursor = decodeCursor(req.query.cursor);
+        filter.$and = [compoundBeforeCursor(cursor)];
+        const rows = await Comment.find(filter)
+            .sort({ createdAt: -1, _id: -1 })
+            .limit(limit + 1)
+            .populate("owner", publicOwnerFields)
+            .lean()
+            .exec();
+        const hasNextPage = rows.length > limit;
+        const comments = rows.slice(0, limit);
+        const nextCursor = hasNextPage
+            ? encodeCursor({
+                createdAt: comments.at(-1).createdAt,
+                _id: comments.at(-1)._id
+            })
+            : null;
+        return res.status(200).json(
+            new ApiResponse(
+                200,
+                {
+                    comments,
+                    pagination: {
+                        limit,
+                        mode: "cursor",
+                        hasNextPage,
+                        nextCursor
+                    }
+                },
+                "Comments retrieved successfully"
+            )
+        );
+    }
     const [comments, totalComments] = await Promise.all([
         Comment.find(filter)
             .sort({ createdAt: -1, _id: -1 })

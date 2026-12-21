@@ -1,6 +1,9 @@
 import "dotenv/config";
 
 import IORedis from "ioredis";
+import { childLogger } from "../utils/logger.js";
+
+const queueConfigLogger = childLogger({ component: "bullmq" });
 import { DB_NAME } from "../constants.js";
 
 const queueEnabledValue = process.env.QUEUE_ENABLED?.trim().toLowerCase();
@@ -26,7 +29,8 @@ if (
 }
 
 const databaseName = process.env.MONGODB_DB_NAME?.trim() || DB_NAME;
-const redisUrl = process.env.REDIS_URL?.trim()
+export const QUEUE_REDIS_URL = process.env.QUEUE_REDIS_URL?.trim()
+    || process.env.REDIS_URL?.trim()
     || "redis://127.0.0.1:6379";
 
 export const QUEUE_ENABLED = queueEnabledValue === "true";
@@ -46,7 +50,11 @@ export const VIDEO_QUEUE_DEFAULT_JOB_OPTIONS = Object.freeze({
 
 const attachConnectionErrorHandler = (connection, role) => {
     connection.on("error", (error) => {
-        console.error(`BullMQ ${role} Redis error:`, error.message);
+        queueConfigLogger.warn({
+            event: "bullmq_redis_error",
+            role,
+            errorCode: error?.code
+        }, "BullMQ Redis error");
     });
 
     return connection;
@@ -54,7 +62,7 @@ const attachConnectionErrorHandler = (connection, role) => {
 
 export const createQueueProducerConnection = () =>
     attachConnectionErrorHandler(
-        new IORedis(redisUrl, {
+        new IORedis(QUEUE_REDIS_URL, {
             lazyConnect: true,
             connectTimeout: 1_000,
             maxRetriesPerRequest: 0,
@@ -67,7 +75,7 @@ export const createQueueProducerConnection = () =>
 
 export const createQueueWorkerConnection = () =>
     attachConnectionErrorHandler(
-        new IORedis(redisUrl, {
+        new IORedis(QUEUE_REDIS_URL, {
             lazyConnect: true,
             connectTimeout: 5_000,
             maxRetriesPerRequest: null,

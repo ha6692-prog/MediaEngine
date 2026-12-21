@@ -1,9 +1,27 @@
 import { createClient } from "redis";
+import { childLogger } from "../utils/logger.js";
+
+const redisLogger = childLogger({ component: "redis" });
 
 const redisEnabled = process.env.REDIS_ENABLED === "true";
+const cacheRedisUrl = process.env.CACHE_REDIS_URL?.trim()
+    || process.env.REDIS_URL?.trim()
+    || "redis://127.0.0.1:6379";
+const commandTimeout = process.env.REDIS_COMMAND_TIMEOUT_MS?.trim()
+    ? Number(process.env.REDIS_COMMAND_TIMEOUT_MS)
+    : 1_500;
+if (
+    !Number.isSafeInteger(commandTimeout)
+    || commandTimeout < 50
+    || commandTimeout > 30_000
+) {
+    throw new RangeError(
+        "REDIS_COMMAND_TIMEOUT_MS must be an integer from 50 to 30000"
+    );
+}
 
 const redisClient = createClient({
-    url: process.env.REDIS_URL,
+    url: cacheRedisUrl,
 
     // Prevent commands from accumulating while Redis is disconnected.
     disableOfflineQueue: true,
@@ -22,11 +40,16 @@ const redisClient = createClient({
 });
 
 redisClient.on("error", (error) => {
-    console.error("Redis error:", error.message);
+    redisLogger.warn({
+        event: "redis_connection_error",
+        errorCode: error?.code
+    }, "Redis connection error");
 });
 
 redisClient.on("ready", () => {
-    console.log("Redis connected successfully");
+    redisLogger.info({
+        event: "redis_ready"
+    }, "Redis connected successfully");
 });
 
 const connectRedis = async () => {
@@ -44,5 +67,7 @@ const isRedisReady = () => {
 export {
     redisClient,
     connectRedis,
-    isRedisReady
+    isRedisReady,
+    commandTimeout,
+    cacheRedisUrl
 };

@@ -1,6 +1,9 @@
 import multer from "multer";
 
 import { ApiError } from "../utils/ApiError.js";
+import { childLogger } from "../utils/logger.js";
+
+const errorLogger = childLogger({ component: "http" });
 
 const isHttpErrorStatus = (statusCode) =>
     Number.isInteger(statusCode) && statusCode >= 400 && statusCode <= 599;
@@ -55,10 +58,22 @@ export const errorMiddleware = (err, req, res, next) => {
         statusCode = 400;
         message = "Malformed JSON request";
         isUnexpected = false;
+    } else if (
+        err?.name === "PayloadTooLargeError"
+        || err?.status === 413
+        || err?.statusCode === 413
+    ) {
+        statusCode = 413;
+        message = "Request payload exceeds the configured size limit";
+        isUnexpected = false;
     }
 
     if (isUnexpected) {
-        console.error("Unhandled application error:", err);
+        errorLogger.error({
+            event: "unhandled_application_error",
+            name: err?.name || "UnknownError",
+            code: err?.code
+        }, "Unhandled application error");
     }
 
     return res.status(statusCode).json({

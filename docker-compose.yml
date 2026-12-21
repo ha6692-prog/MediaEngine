@@ -1,0 +1,26 @@
+services:
+  redis-cache:
+    image: redis:7-alpine
+    command:
+      - redis-server
+      - --appendonly
+      - "no"
+      - --maxmemory
+      - "512mb"
+      - --maxmemory-policy
+      - allkeys-lru
+    ports:
+      - "6379:6379"
+
+  redis-queue:
+    image: redis:7-alpine
+    command:
+      - redis-server
+      - --appendonly
+      - "yes"
+      - --maxmemory
+      - "1gb"
+      - --maxmemory-policy
+      - noeviction
+    ports:
+      - "6380:6379"

@@ -27,8 +27,11 @@ const commentSchema = new mongoose.Schema(
     }
 );
 
-commentSchema.index({ video: 1, createdAt: -1 });
-commentSchema.index({ owner: 1 });
+commentSchema.index(
+    { video: 1, createdAt: -1, _id: -1 },
+    { name: "video_createdAt_id" }
+);
+commentSchema.index({ owner: 1, _id: -1 }, { name: "owner_id" });
 
 commentSchema.plugin(mongooseAggregatePaginate);
 

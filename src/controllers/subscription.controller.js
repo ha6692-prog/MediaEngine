@@ -5,6 +5,11 @@ import { User } from "../models/user.model.js";
 import { ApiError } from "../utils/ApiError.js";
 import { ApiResponse } from "../utils/ApiResponse.js";
 import { asyncHandler } from "../utils/asyncHandler.js";
+import {
+    compoundBeforeCursor,
+    decodeCursor,
+    encodeCursor
+} from "../utils/cursorPagination.js";
 
 const publicUserFields = "username fullName avatar";
 const maximumPageSize = 100;
@@ -113,6 +118,43 @@ export const getChannelSubscribers = asyncHandler(async (req, res) => {
 
     const { page, limit, skip } = parsePagination(req.query);
     const filter = { channel: channelObjectId };
+    if (req.query.cursor !== undefined) {
+        const cursor = decodeCursor(req.query.cursor);
+        const rows = await Subscription.find({
+            channel: channelObjectId,
+            $and: [compoundBeforeCursor(cursor)]
+        })
+            .sort({ createdAt: -1, _id: -1 })
+            .limit(limit + 1)
+            .populate("subscriber", publicUserFields)
+            .lean()
+            .exec();
+        const hasNextPage = rows.length > limit;
+        const subscriptions = rows.slice(0, limit);
+        const nextCursor = hasNextPage
+            ? encodeCursor({
+                createdAt: subscriptions.at(-1).createdAt,
+                _id: subscriptions.at(-1)._id
+            })
+            : null;
+        return res.status(200).json(
+            new ApiResponse(
+                200,
+                {
+                    subscribers: subscriptions.map(
+                        (subscription) => subscription.subscriber
+                    ),
+                    pagination: {
+                        limit,
+                        mode: "cursor",
+                        hasNextPage,
+                        nextCursor
+                    }
+                },
+                "Channel subscribers retrieved successfully"
+            )
+        );
+    }
     const [subscriptions, totalSubscribers] = await Promise.all([
         Subscription.find(filter)
             .sort({ createdAt: -1, _id: -1 })
@@ -147,6 +189,43 @@ export const getChannelSubscribers = asyncHandler(async (req, res) => {
 export const getSubscribedChannels = asyncHandler(async (req, res) => {
     const { page, limit, skip } = parsePagination(req.query);
     const filter = { subscriber: req.user._id };
+    if (req.query.cursor !== undefined) {
+        const cursor = decodeCursor(req.query.cursor);
+        const rows = await Subscription.find({
+            subscriber: req.user._id,
+            $and: [compoundBeforeCursor(cursor)]
+        })
+            .sort({ createdAt: -1, _id: -1 })
+            .limit(limit + 1)
+            .populate("channel", publicUserFields)
+            .lean()
+            .exec();
+        const hasNextPage = rows.length > limit;
+        const subscriptions = rows.slice(0, limit);
+        const nextCursor = hasNextPage
+            ? encodeCursor({
+                createdAt: subscriptions.at(-1).createdAt,
+                _id: subscriptions.at(-1)._id
+            })
+            : null;
+        return res.status(200).json(
+            new ApiResponse(
+                200,
+                {
+                    channels: subscriptions.map(
+                        (subscription) => subscription.channel
+                    ),
+                    pagination: {
+                        limit,
+                        mode: "cursor",
+                        hasNextPage,
+                        nextCursor
+                    }
+                },
+                "Subscribed channels retrieved successfully"
+            )
+        );
+    }
     const [subscriptions, totalChannels] = await Promise.all([
         Subscription.find(filter)
             .sort({ createdAt: -1, _id: -1 })

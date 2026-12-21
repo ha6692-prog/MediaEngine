@@ -3,6 +3,7 @@ import { isIP } from "node:net";
 
 import { checkRateLimit } from "../services/rateLimit.service.js";
 import { ApiError } from "../utils/ApiError.js";
+import { recordRateLimitedRequest } from "../utils/metrics.js";
 
 const validPolicyName = /^[a-zA-Z0-9][a-zA-Z0-9:_-]{0,63}$/;
 const validKeyBy = new Set(["ip", "user"]);
@@ -204,6 +205,7 @@ export const createRateLimiter = (policy) => {
                 }
 
                 res.setHeader("Retry-After", "1");
+                recordRateLimitedRequest(policy.name);
                 return res.status(503).json({
                     statusCode: 503,
                     success: false,
@@ -215,6 +217,7 @@ export const createRateLimiter = (policy) => {
 
             if (!result.allowed) {
                 const retryAfter = Math.max(1, result.retryAfter);
+                recordRateLimitedRequest(policy.name);
                 res.setHeader("Retry-After", String(retryAfter));
                 return next(new ApiError(429, "Too many requests"));
             }

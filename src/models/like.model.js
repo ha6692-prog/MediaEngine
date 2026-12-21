@@ -50,5 +50,12 @@ likeSchema.index(
     { tweet: 1, likedBy: 1 },
     { unique: true, partialFilterExpression: { tweet: { $type: "objectId" } } }
 );
+likeSchema.index(
+    { likedBy: 1, video: 1, createdAt: -1, _id: -1 },
+    {
+        name: "likedBy_video_createdAt_id",
+        partialFilterExpression: { video: { $type: "objectId" } }
+    }
+);
 
 export const Like = mongoose.model("Like", likeSchema);

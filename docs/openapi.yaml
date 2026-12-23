@@ -1,0 +1,1926 @@
+openapi: 3.1.0
+info:
+  title: MediaEngine API
+  version: 1.0.0
+  description: |
+    OpenAPI documentation for the Express API implemented in this repository.
+    Successful JSON responses use `{ statusCode, success, message, data }`.
+    Errors use `{ statusCode, success: false, message, data: null, errors }`.
+
+    Every `/api/v1` request is subject to the global API rate-limit policy.
+    Responses include `RateLimit-Limit` and `RateLimit-Policy`; when Redis
+    rate-limit state is available, `RateLimit-Remaining` and `RateLimit-Reset`
+    are also returned. `X-RateLimit-*` compatibility headers are emitted too.
+    A rejection returns `429` or, for a fail-closed policy during a Redis
+    outage, `503`; `Retry-After` accompanies those responses.
+
+    Responses include `X-Request-ID` and `X-Correlation-ID`. Cookie-based
+    authentication uses an HttpOnly access cookie. State-changing cookie-auth
+    requests must send the CSRF cookie value in `X-CSRF-Token`; bearer-token
+    clients are exempt from the CSRF check.
+  contact:
+    name: MediaEngine maintainers
+servers:
+  - url: http://localhost:8001
+    description: Local API (configure PORT to change)
+tags:
+  - name: Health
+  - name: Authentication
+  - name: Users
+  - name: Videos
+  - name: Video processing
+  - name: HLS
+  - name: Comments
+  - name: Likes
+  - name: Playlists
+  - name: Subscriptions
+  - name: Tweets
+  - name: Watch history
+  - name: Dashboard
+paths:
+  /:
+    get:
+      operationId: getRootStatus
+      summary: Get the API status message
+      responses:
+        "200":
+          description: API is running
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  message:
+                    type: string
+                    example: Backend is running
+
+  /health/live:
+    get:
+      tags: [Health]
+      operationId: getLiveness
+      summary: Check whether the API process is alive
+      responses:
+        "200":
+          description: Process is alive
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Liveness"
+
+  /health/ready:
+    get:
+      tags: [Health]
+      operationId: getReadiness
+      summary: Check MongoDB readiness and optional dependency degradation
+      responses:
+        "200":
+          description: MongoDB is ready; optional dependencies may be degraded
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Readiness"
+        "503":
+          description: Essential MongoDB dependency is not ready
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ApiError"
+
+  /health/metrics:
+    get:
+      tags: [Health]
+      operationId: getPrometheusMetrics
+      summary: Read Prometheus exposition metrics
+      security:
+        - metricsBearer: []
+      responses:
+        "200":
+          description: Prometheus text exposition format
+          content:
+            text/plain:
+              schema:
+                type: string
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          description: Metrics endpoint is disabled
+        "503":
+          description: Metrics endpoint is enabled but not configured for production
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ApiError"
+
+  /api/v1/csrf-token:
+    get:
+      tags: [Authentication]
+      operationId: issueCsrfToken
+      summary: Issue a CSRF cookie and matching token
+      responses:
+        "200":
+          description: CSRF token issued; also sets the csrfToken cookie
+          headers:
+            Set-Cookie:
+              schema:
+                type: string
+              description: Non-HttpOnly csrfToken cookie
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CsrfTokenResponse"
+        "500":
+          $ref: "#/components/responses/ServerError"
+
+  /api/v1/users/register:
+    post:
+      tags: [Authentication, Users]
+      operationId: registerUser
+      summary: Register a user account
+      description: Requires an avatar image; a cover image is optional. Images are uploaded to Cloudinary.
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              $ref: "#/components/schemas/RegisterUserRequest"
+      responses:
+        "201":
+          description: User created and authentication cookies set
+          headers:
+            Set-Cookie:
+              schema:
+                type: string
+              description: Access and refresh authentication cookies
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/UserResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "409":
+          $ref: "#/components/responses/Conflict"
+        "413":
+          $ref: "#/components/responses/PayloadTooLarge"
+        "429":
+          $ref: "#/components/responses/RateLimited"
+        "502":
+          $ref: "#/components/responses/UpstreamFailure"
+
+  /api/v1/users/login:
+    post:
+      tags: [Authentication]
+      operationId: loginUser
+      summary: Authenticate by email or username
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/LoginRequest"
+      responses:
+        "200":
+          description: Authenticated user returned; access and refresh cookies are set
+          headers:
+            Set-Cookie:
+              schema:
+                type: string
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/UserResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "429":
+          $ref: "#/components/responses/RateLimited"
+
+  /api/v1/users/logout:
+    post:
+      tags: [Authentication]
+      operationId: logoutUser
+      summary: Revoke the current session
+      security:
+        - bearerAuth: []
+        - accessTokenCookie: []
+          csrfToken: []
+      responses:
+        "200":
+          description: Session revoked and auth cookies cleared
+          headers:
+            Set-Cookie:
+              schema:
+                type: string
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/EmptySuccess"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/CsrfForbidden"
+
+  /api/v1/users/refresh-token:
+    post:
+      tags: [Authentication]
+      operationId: refreshAccessToken
+      summary: Rotate the refresh token and issue new auth cookies
+      description: Reads the HttpOnly refreshToken cookie; refresh tokens are rotated and replay is rejected.
+      security:
+        - refreshTokenCookie: []
+      responses:
+        "200":
+          description: Cookies rotated
+          headers:
+            Set-Cookie:
+              schema:
+                type: string
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/EmptySuccess"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "429":
+          $ref: "#/components/responses/RateLimited"
+
+  /api/v1/users/current-user:
+    get:
+      tags: [Users]
+      operationId: getCurrentUser
+      summary: Get the authenticated user's profile
+      security:
+        - bearerAuth: []
+        - accessTokenCookie: []
+      responses:
+        "200":
+          description: Current user profile
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/UserResponse"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+
+  /api/v1/users/change-password:
+    post:
+      tags: [Authentication]
+      operationId: changeCurrentPassword
+      summary: Change the authenticated user's password
+      security:
+        - bearerAuth: []
+        - accessTokenCookie: []
+          csrfToken: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [oldPassword, newPassword]
+              properties:
+                oldPassword:
+                  type: string
+                  format: password
+                newPassword:
+                  type: string
+                  format: password
+                  minLength: 8
+                  maxLength: 72
+      responses:
+        "200":
+          $ref: "#/components/responses/EmptySuccess"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/CsrfForbidden"
+
+  /api/v1/users/update-account:
+    patch:
+      tags: [Users]
+      operationId: updateAccountDetails
+      summary: Update account name or email
+      security:
+        - bearerAuth: []
+        - accessTokenCookie: []
+          csrfToken: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              minProperties: 1
+              additionalProperties: false
+              properties:
+                fullName:
+                  type: string
+                email:
+                  type: string
+                  format: email
+      responses:
+        "200":
+          $ref: "#/components/responses/GenericSuccess"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/CsrfForbidden"
+        "409":
+          $ref: "#/components/responses/Conflict"
+
+  /api/v1/users/avatar:
+    patch:
+      tags: [Users]
+      operationId: updateUserAvatar
+      summary: Replace the authenticated user's avatar
+      security:
+        - bearerAuth: []
+        - accessTokenCookie: []
+          csrfToken: []
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              required: [avatar]
+              properties:
+                avatar:
+                  type: string
+                  format: binary
+      responses:
+        "200":
+          $ref: "#/components/responses/GenericSuccess"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/CsrfForbidden"
+        "413":
+          $ref: "#/components/responses/PayloadTooLarge"
+        "429":
+          $ref: "#/components/responses/RateLimited"
+        "502":
+          $ref: "#/components/responses/UpstreamFailure"
+
+  /api/v1/users/cover-image:
+    patch:
+      tags: [Users]
+      operationId: updateUserCoverImage
+      summary: Replace the authenticated user's cover image
+      security:
+        - bearerAuth: []
+        - accessTokenCookie: []
+          csrfToken: []
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              required: [coverImage]
+              properties:
+                coverImage:
+                  type: string
+                  format: binary
+      responses:
+        "200":
+          $ref: "#/components/responses/GenericSuccess"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/CsrfForbidden"
+        "413":
+          $ref: "#/components/responses/PayloadTooLarge"
+        "429":
+          $ref: "#/components/responses/RateLimited"
+        "502":
+          $ref: "#/components/responses/UpstreamFailure"
+
+  /api/v1/users/channel/{username}:
+    get:
+      tags: [Users]
+      operationId: getUserChannelProfile
+      summary: Get a public channel profile
+      parameters:
+        - name: username
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          $ref: "#/components/responses/GenericSuccess"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "404":
+          $ref: "#/components/responses/NotFound"
+
+  /api/v1/videos:
+    get:
+      tags: [Videos]
+      operationId: getAllVideos
+      summary: List published videos
+      description: |
+        Supports offset pagination and cursor pagination. Cursor mode is
+        available only for `createdAt` descending ordering. The default feed
+        may be served from Redis; `X-Cache` is `HIT`, `MISS`, or `BYPASS`.
+      parameters:
+        - $ref: "#/components/parameters/Page"
+        - $ref: "#/components/parameters/Limit100"
+        - $ref: "#/components/parameters/Cursor"
+        - name: query
+          in: query
+          schema:
+            type: string
+            maxLength: 200
+        - name: sortBy
+          in: query
+          schema:
+            type: string
+            enum: [createdAt, title, views, duration]
+            default: createdAt
+        - name: sortType
+          in: query
+          schema:
+            type: string
+            enum: [asc, desc, "1", "-1"]
+            default: desc
+        - name: userId
+          in: query
+          schema:
+            $ref: "#/components/schemas/ObjectId"
+      responses:
+        "200":
+          description: Published video page or cursor result
+          headers:
+            X-Cache:
+              schema:
+                type: string
+                enum: [HIT, MISS, BYPASS]
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/VideoListResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "429":
+          $ref: "#/components/responses/RateLimited"
+    post:
+      tags: [Videos, Video processing]
+      operationId: uploadVideo
+      summary: Accept a video for asynchronous processing
+      description: |
+        Authenticated multipart upload. `Idempotency-Key` must contain 8–128
+        visible ASCII characters. A matching retry returns the prior accepted
+        job; reusing the key for different content returns 409. The response
+        indicates whether durable queue submission remains pending.
+      security:
+        - bearerAuth: []
+        - accessTokenCookie: []
+          csrfToken: []
+      parameters:
+        - name: Idempotency-Key
+          in: header
+          required: true
+          schema:
+            type: string
+            minLength: 8
+            maxLength: 128
+            pattern: "^[\\x21-\\x7e]+$"
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              $ref: "#/components/schemas/VideoUploadRequest"
+      responses:
+        "202":
+          description: Accepted for asynchronous processing
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ProcessingAcceptedResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/CsrfForbidden"
+        "409":
+          $ref: "#/components/responses/Conflict"
+        "413":
+          $ref: "#/components/responses/PayloadTooLarge"
+        "429":
+          $ref: "#/components/responses/RateLimited"
+        "502":
+          $ref: "#/components/responses/UpstreamFailure"
+
+  /api/v1/videos/{videoId}:
+    parameters:
+      - $ref: "#/components/parameters/VideoId"
+    get:
+      tags: [Videos]
+      operationId: getVideoById
+      summary: Get a published video
+      responses:
+        "200":
+          description: Published video
+          headers:
+            X-Cache:
+              schema:
+                type: string
+                enum: [BYPASS]
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/VideoResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "404":
+          $ref: "#/components/responses/NotFound"
+    patch:
+      tags: [Videos]
+      operationId: updateVideo
+      summary: Update a video's title or description
+      security:
+        - bearerAuth: []
+        - accessTokenCookie: []
+          csrfToken: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              minProperties: 1
+              additionalProperties: false
+              properties:
+                title:
+                  type: string
+                  minLength: 1
+                description:
+                  type: string
+      responses:
+        "200":
+          $ref: "#/components/responses/GenericSuccess"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/CsrfForbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+    delete:
+      tags: [Videos]
+      operationId: deleteVideo
+      summary: Delete an owned video
+      security:
+        - bearerAuth: []
+        - accessTokenCookie: []
+          csrfToken: []
+      responses:
+        "200":
+          $ref: "#/components/responses/GenericSuccess"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/CsrfForbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+
+  /api/v1/videos/{videoId}/publish:
+    parameters:
+      - $ref: "#/components/parameters/VideoId"
+    patch:
+      tags: [Videos]
+      operationId: toggleVideoPublishStatus
+      summary: Publish or unpublish an owned video
+      description: Publishing is rejected until processing has completed.
+      security:
+        - bearerAuth: []
+        - accessTokenCookie: []
+          csrfToken: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [isPublished]
+              properties:
+                isPublished:
+                  type: boolean
+      responses:
+        "200":
+          $ref: "#/components/responses/GenericSuccess"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/CsrfForbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/Conflict"
+
+  /api/v1/videos/{videoId}/processing:
+    parameters:
+      - $ref: "#/components/parameters/VideoId"
+    get:
+      tags: [Video processing]
+      operationId: getVideoProcessingStatus
+      summary: Read processing state for an owned video
+      security:
+        - bearerAuth: []
+        - accessTokenCookie: []
+      responses:
+        "200":
+          description: Current status, progress, timestamps and queue-intent state
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ProcessingStatusResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
+
+  /api/v1/videos/{videoId}/retry:
+    parameters:
+      - $ref: "#/components/parameters/VideoId"
+    post:
+      tags: [Video processing]
+      operationId: retryVideoProcessing
+      summary: Retry a failed unpublished video
+      description: Creates a new processing version and returns 202; queue submission may remain pending for reconciliation.
+      security:
+        - bearerAuth: []
+        - accessTokenCookie: []
+          csrfToken: []
+      responses:
+        "202":
+          description: Retry accepted
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ProcessingAcceptedResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/CsrfForbidden"
+        "409":
+          $ref: "#/components/responses/Conflict"
+        "429":
+          $ref: "#/components/responses/RateLimited"
+
+  /api/v1/videos/{videoId}/variants:
+    parameters:
+      - $ref: "#/components/parameters/VideoId"
+    get:
+      tags: [Videos]
+      operationId: getAvailableVideoVariants
+      summary: Get playback variants and signed media URLs
+      security:
+        - bearerAuth: []
+        - accessTokenCookie: []
+      responses:
+        "200":
+          $ref: "#/components/responses/GenericSuccess"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/Conflict"
+
+  /api/v1/videos/{videoId}/hls/master.m3u8:
+    parameters:
+      - $ref: "#/components/parameters/VideoId"
+    get:
+      tags: [HLS]
+      operationId: getHlsMasterPlaylist
+      summary: Deliver the local HLS master playlist
+      description: Published media is public; unpublished HLS is delivered only to its owner.
+      security:
+        - {}
+        - bearerAuth: []
+        - accessTokenCookie: []
+      responses:
+        "200":
+          description: HLS master playlist
+          content:
+            application/vnd.apple.mpegurl:
+              schema:
+                type: string
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "404":
+          $ref: "#/components/responses/NotFound"
+
+  /api/v1/videos/{videoId}/hls/{variant}/{asset}:
+    get:
+      tags: [HLS]
+      operationId: getHlsAsset
+      summary: Deliver a local HLS variant playlist or MPEG-TS segment
+      description: Asset names are restricted to `index.m3u8` or `segment-NNNNN.ts`.
+      security:
+        - {}
+        - bearerAuth: []
+        - accessTokenCookie: []
+      parameters:
+        - $ref: "#/components/parameters/VideoId"
+        - name: variant
+          in: path
+          required: true
+          schema:
+            type: string
+            pattern: "^(360|480|720|1080|1440|2160)p$"
+        - name: asset
+          in: path
+          required: true
+          schema:
+            type: string
+            pattern: "^(index\\.m3u8|segment-[0-9]{5}\\.ts)$"
+      responses:
+        "200":
+          description: HLS playlist or transport-stream segment
+          content:
+            application/vnd.apple.mpegurl:
+              schema:
+                type: string
+            video/mp2t:
+              schema:
+                type: string
+                format: binary
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "404":
+          $ref: "#/components/responses/NotFound"
+
+  /api/v1/comments/video/{videoId}:
+    get:
+      tags: [Comments]
+      operationId: getVideoComments
+      summary: List comments for a published video
+      parameters:
+        - $ref: "#/components/parameters/VideoId"
+        - $ref: "#/components/parameters/Page"
+        - $ref: "#/components/parameters/Limit100"
+        - $ref: "#/components/parameters/Cursor"
+      responses:
+        "200":
+          $ref: "#/components/responses/GenericSuccess"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "404":
+          $ref: "#/components/responses/NotFound"
+    post:
+      tags: [Comments]
+      operationId: addComment
+      summary: Add a comment to a published video
+      security:
+        - bearerAuth: []
+        - accessTokenCookie: []
+          csrfToken: []
+      parameters:
+        - $ref: "#/components/parameters/VideoId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ContentRequest"
+      responses:
+        "201":
+          $ref: "#/components/responses/Created"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/CsrfForbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+
+  /api/v1/comments/{commentId}:
+    parameters:
+      - $ref: "#/components/parameters/CommentId"
+    patch:
+      tags: [Comments]
+      operationId: updateComment
+      summary: Update an owned comment
+      security:
+        - bearerAuth: []
+        - accessTokenCookie: []
+          csrfToken: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ContentRequest"
+      responses:
+        "200":
+          $ref: "#/components/responses/GenericSuccess"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/CsrfForbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+    delete:
+      tags: [Comments]
+      operationId: deleteComment
+      summary: Delete an owned comment
+      security:
+        - bearerAuth: []
+        - accessTokenCookie: []
+          csrfToken: []
+      responses:
+        "200":
+          $ref: "#/components/responses/GenericSuccess"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/CsrfForbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+
+  /api/v1/likes/videos:
+    get:
+      tags: [Likes]
+      operationId: getLikedVideos
+      summary: List the authenticated user's liked videos
+      security:
+        - bearerAuth: []
+        - accessTokenCookie: []
+      parameters:
+        - $ref: "#/components/parameters/Page"
+        - $ref: "#/components/parameters/Limit100"
+        - $ref: "#/components/parameters/Cursor"
+      responses:
+        "200":
+          $ref: "#/components/responses/GenericSuccess"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+
+  /api/v1/likes/{targetType}/{targetId}:
+    put:
+      tags: [Likes]
+      operationId: setLikeState
+      summary: Set or clear a like on a supported target
+      security:
+        - bearerAuth: []
+        - accessTokenCookie: []
+          csrfToken: []
+      parameters:
+        - name: targetType
+          in: path
+          required: true
+          schema:
+            type: string
+            enum: [video, comment, tweet]
+        - name: targetId
+          in: path
+          required: true
+          schema:
+            $ref: "#/components/schemas/ObjectId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [isLiked]
+              properties:
+                isLiked:
+                  type: boolean
+      responses:
+        "200":
+          $ref: "#/components/responses/GenericSuccess"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/CsrfForbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/Conflict"
+
+  /api/v1/playlists:
+    get:
+      tags: [Playlists]
+      operationId: getUserPlaylists
+      summary: List the authenticated user's playlists
+      security:
+        - bearerAuth: []
+        - accessTokenCookie: []
+      parameters:
+        - $ref: "#/components/parameters/Page"
+        - $ref: "#/components/parameters/Limit100"
+      responses:
+        "200":
+          $ref: "#/components/responses/GenericSuccess"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+    post:
+      tags: [Playlists]
+      operationId: createPlaylist
+      summary: Create a playlist
+      security:
+        - bearerAuth: []
+        - accessTokenCookie: []
+          csrfToken: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/PlaylistRequest"
+      responses:
+        "201":
+          $ref: "#/components/responses/Created"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/CsrfForbidden"
+
+  /api/v1/playlists/{playlistId}:
+    parameters:
+      - $ref: "#/components/parameters/PlaylistId"
+    get:
+      tags: [Playlists]
+      operationId: getPlaylistById
+      summary: Get an owned playlist
+      security:
+        - bearerAuth: []
+        - accessTokenCookie: []
+      responses:
+        "200":
+          $ref: "#/components/responses/GenericSuccess"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
+    patch:
+      tags: [Playlists]
+      operationId: updatePlaylist
+      summary: Update an owned playlist
+      security:
+        - bearerAuth: []
+        - accessTokenCookie: []
+          csrfToken: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/PlaylistRequest"
+      responses:
+        "200":
+          $ref: "#/components/responses/GenericSuccess"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/CsrfForbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+    delete:
+      tags: [Playlists]
+      operationId: deletePlaylist
+      summary: Delete an owned playlist
+      security:
+        - bearerAuth: []
+        - accessTokenCookie: []
+          csrfToken: []
+      responses:
+        "200":
+          $ref: "#/components/responses/GenericSuccess"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/CsrfForbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+
+  /api/v1/playlists/{playlistId}/videos/{videoId}:
+    parameters:
+      - $ref: "#/components/parameters/PlaylistId"
+      - $ref: "#/components/parameters/VideoId"
+    put:
+      tags: [Playlists]
+      operationId: addVideoToPlaylist
+      summary: Add a published video to an owned playlist
+      security:
+        - bearerAuth: []
+        - accessTokenCookie: []
+          csrfToken: []
+      responses:
+        "200":
+          $ref: "#/components/responses/GenericSuccess"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/CsrfForbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/Conflict"
+    delete:
+      tags: [Playlists]
+      operationId: removeVideoFromPlaylist
+      summary: Remove a video from an owned playlist
+      security:
+        - bearerAuth: []
+        - accessTokenCookie: []
+          csrfToken: []
+      responses:
+        "200":
+          $ref: "#/components/responses/GenericSuccess"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/CsrfForbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+
+  /api/v1/subscriptions/channels/{channelId}:
+    patch:
+      tags: [Subscriptions]
+      operationId: updateSubscriptionState
+      summary: Subscribe or unsubscribe from a channel
+      security:
+        - bearerAuth: []
+        - accessTokenCookie: []
+          csrfToken: []
+      parameters:
+        - name: channelId
+          in: path
+          required: true
+          schema:
+            $ref: "#/components/schemas/ObjectId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [isSubscribed]
+              properties:
+                isSubscribed:
+                  type: boolean
+      responses:
+        "200":
+          $ref: "#/components/responses/GenericSuccess"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/CsrfForbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/Conflict"
+
+  /api/v1/subscriptions/channels/{channelId}/subscribers:
+    get:
+      tags: [Subscriptions]
+      operationId: getChannelSubscribers
+      summary: List a channel's subscribers
+      parameters:
+        - name: channelId
+          in: path
+          required: true
+          schema:
+            $ref: "#/components/schemas/ObjectId"
+        - $ref: "#/components/parameters/Page"
+        - $ref: "#/components/parameters/Limit100"
+        - $ref: "#/components/parameters/Cursor"
+      responses:
+        "200":
+          $ref: "#/components/responses/GenericSuccess"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "404":
+          $ref: "#/components/responses/NotFound"
+
+  /api/v1/subscriptions/me/channels:
+    get:
+      tags: [Subscriptions]
+      operationId: getSubscribedChannels
+      summary: List channels followed by the authenticated user
+      security:
+        - bearerAuth: []
+        - accessTokenCookie: []
+      parameters:
+        - $ref: "#/components/parameters/Page"
+        - $ref: "#/components/parameters/Limit100"
+        - $ref: "#/components/parameters/Cursor"
+      responses:
+        "200":
+          $ref: "#/components/responses/GenericSuccess"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+
+  /api/v1/tweets:
+    get:
+      tags: [Tweets]
+      operationId: getTweets
+      summary: List public tweets
+      parameters:
+        - $ref: "#/components/parameters/Page"
+        - $ref: "#/components/parameters/Limit100"
+      responses:
+        "200":
+          $ref: "#/components/responses/GenericSuccess"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+    post:
+      tags: [Tweets]
+      operationId: createTweet
+      summary: Create a tweet
+      security:
+        - bearerAuth: []
+        - accessTokenCookie: []
+          csrfToken: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ContentRequest"
+      responses:
+        "201":
+          $ref: "#/components/responses/Created"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/CsrfForbidden"
+
+  /api/v1/tweets/{tweetId}:
+    parameters:
+      - name: tweetId
+        in: path
+        required: true
+        schema:
+          $ref: "#/components/schemas/ObjectId"
+    get:
+      tags: [Tweets]
+      operationId: getTweetById
+      summary: Get a public tweet
+      responses:
+        "200":
+          $ref: "#/components/responses/GenericSuccess"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "404":
+          $ref: "#/components/responses/NotFound"
+    patch:
+      tags: [Tweets]
+      operationId: updateTweet
+      summary: Update an owned tweet
+      security:
+        - bearerAuth: []
+        - accessTokenCookie: []
+          csrfToken: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ContentRequest"
+      responses:
+        "200":
+          $ref: "#/components/responses/GenericSuccess"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/CsrfForbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+    delete:
+      tags: [Tweets]
+      operationId: deleteTweet
+      summary: Delete an owned tweet
+      security:
+        - bearerAuth: []
+        - accessTokenCookie: []
+          csrfToken: []
+      responses:
+        "200":
+          $ref: "#/components/responses/GenericSuccess"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/CsrfForbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+
+  /api/v1/watch-history:
+    get:
+      tags: [Watch history]
+      operationId: getWatchHistory
+      summary: List the authenticated user's playback history
+      security:
+        - bearerAuth: []
+        - accessTokenCookie: []
+      parameters:
+        - $ref: "#/components/parameters/Page"
+        - $ref: "#/components/parameters/Limit100"
+        - $ref: "#/components/parameters/Cursor"
+      responses:
+        "200":
+          $ref: "#/components/responses/GenericSuccess"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+
+  /api/v1/watch-history/videos/{videoId}/progress:
+    post:
+      tags: [Watch history]
+      operationId: recordPlaybackProgress
+      summary: Record playback progress for a published video
+      security:
+        - bearerAuth: []
+        - accessTokenCookie: []
+          csrfToken: []
+      parameters:
+        - $ref: "#/components/parameters/VideoId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [progress]
+              properties:
+                progress:
+                  type: number
+                  minimum: 0
+                  description: Playback offset in seconds; cannot exceed video duration.
+      responses:
+        "200":
+          $ref: "#/components/responses/GenericSuccess"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/CsrfForbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+
+  /api/v1/dashboard/stats:
+    get:
+      tags: [Dashboard]
+      operationId: getCreatorStats
+      summary: Get creator dashboard statistics
+      security:
+        - bearerAuth: []
+        - accessTokenCookie: []
+      responses:
+        "200":
+          $ref: "#/components/responses/GenericSuccess"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+
+  /api/v1/dashboard/videos:
+    get:
+      tags: [Dashboard]
+      operationId: getCreatorVideos
+      summary: List the authenticated creator's videos
+      security:
+        - bearerAuth: []
+        - accessTokenCookie: []
+      parameters:
+        - $ref: "#/components/parameters/Page"
+        - $ref: "#/components/parameters/Limit100"
+      responses:
+        "200":
+          $ref: "#/components/responses/GenericSuccess"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+
+  /api/v1/dashboard/top-videos:
+    get:
+      tags: [Dashboard]
+      operationId: getTopVideos
+      summary: Get top creator videos by a supported metric
+      security:
+        - bearerAuth: []
+        - accessTokenCookie: []
+      parameters:
+        - name: metric
+          in: query
+          schema:
+            type: string
+            enum: [views, likes, comments]
+            default: views
+        - name: limit
+          in: query
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 50
+            default: 10
+      responses:
+        "200":
+          $ref: "#/components/responses/GenericSuccess"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+    accessTokenCookie:
+      type: apiKey
+      in: cookie
+      name: accessToken
+    refreshTokenCookie:
+      type: apiKey
+      in: cookie
+      name: refreshToken
+    csrfToken:
+      type: apiKey
+      in: header
+      name: X-CSRF-Token
+    metricsBearer:
+      type: http
+      scheme: bearer
+      description: Uses METRICS_TOKEN, not an application JWT.
+  parameters:
+    VideoId:
+      name: videoId
+      in: path
+      required: true
+      schema:
+        $ref: "#/components/schemas/ObjectId"
+    CommentId:
+      name: commentId
+      in: path
+      required: true
+      schema:
+        $ref: "#/components/schemas/ObjectId"
+    PlaylistId:
+      name: playlistId
+      in: path
+      required: true
+      schema:
+        $ref: "#/components/schemas/ObjectId"
+    Page:
+      name: page
+      in: query
+      description: One-based page number for offset pagination.
+      schema:
+        type: integer
+        minimum: 1
+        default: 1
+    Limit100:
+      name: limit
+      in: query
+      description: Page size; the default is endpoint-specific.
+      schema:
+        type: integer
+        minimum: 1
+        maximum: 100
+    Cursor:
+      name: cursor
+      in: query
+      description: Opaque cursor returned by the prior page; supported on cursor-enabled feeds.
+      schema:
+        type: string
+  headers:
+    RequestId:
+      description: Request/correlation identifier generated or accepted by the API.
+      schema:
+        type: string
+    RateLimitLimit:
+      description: Maximum requests allowed by the selected policy.
+      schema:
+        type: string
+    RateLimitPolicy:
+      description: Policy limit and window.
+      schema:
+        type: string
+    RateLimitRemaining:
+      description: Requests remaining in the current window when Redis is available.
+      schema:
+        type: string
+    RateLimitReset:
+      description: Seconds until the current window resets when Redis is available.
+      schema:
+        type: string
+    RetryAfter:
+      description: Seconds before retrying after 429 or fail-closed 503.
+      schema:
+        type: string
+  responses:
+    GenericSuccess:
+      description: Successful request
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ApiSuccess"
+    EmptySuccess:
+      description: Successful request with empty data
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/EmptySuccess"
+    Created:
+      description: Resource created
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ApiSuccess"
+    BadRequest:
+      description: Invalid request or validation failure
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ApiError"
+    Unauthorized:
+      description: Authentication required or credentials invalid
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ApiError"
+    CsrfForbidden:
+      description: Cookie-authenticated request failed CSRF validation
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ApiError"
+    NotFound:
+      description: Resource not found or not visible to this caller
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ApiError"
+    Conflict:
+      description: Resource state conflict
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ApiError"
+    PayloadTooLarge:
+      description: Upload exceeds configured size constraints
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ApiError"
+    RateLimited:
+      description: Rate limit exceeded, or rate limiting is unavailable under a fail-closed policy
+      headers:
+        RateLimit-Limit:
+          $ref: "#/components/headers/RateLimitLimit"
+        RateLimit-Policy:
+          $ref: "#/components/headers/RateLimitPolicy"
+        RateLimit-Remaining:
+          $ref: "#/components/headers/RateLimitRemaining"
+        RateLimit-Reset:
+          $ref: "#/components/headers/RateLimitReset"
+        Retry-After:
+          $ref: "#/components/headers/RetryAfter"
+        X-RateLimit-Limit:
+          $ref: "#/components/headers/RateLimitLimit"
+        X-RateLimit-Remaining:
+          $ref: "#/components/headers/RateLimitRemaining"
+        X-RateLimit-Reset:
+          $ref: "#/components/headers/RateLimitReset"
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ApiError"
+    UpstreamFailure:
+      description: Media storage provider failed or returned an invalid result
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ApiError"
+    ServerError:
+      description: Unexpected server or configuration failure
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ApiError"
+  schemas:
+    ObjectId:
+      type: string
+      pattern: "^[a-fA-F0-9]{24}$"
+      example: "507f1f77bcf86cd799439011"
+    ApiSuccess:
+      type: object
+      required: [statusCode, success, message, data]
+      properties:
+        statusCode:
+          type: integer
+          example: 200
+        success:
+          type: boolean
+          const: true
+        message:
+          type: string
+        data:
+          type: object
+          additionalProperties: true
+    EmptySuccess:
+      type: object
+      required: [statusCode, success, message, data]
+      properties:
+        statusCode:
+          type: integer
+          example: 200
+        success:
+          type: boolean
+          const: true
+        message:
+          type: string
+        data:
+          type: object
+          additionalProperties: true
+          example: {}
+    ApiError:
+      type: object
+      required: [statusCode, success, message, data, errors]
+      properties:
+        statusCode:
+          type: integer
+          minimum: 400
+          maximum: 599
+        success:
+          type: boolean
+          const: false
+        message:
+          type: string
+        data:
+          type: "null"
+        errors:
+          type: array
+          items:
+            type: object
+            properties:
+              field:
+                type: string
+              message:
+                type: string
+    Liveness:
+      type: object
+      required: [status, timestamp]
+      properties:
+        status:
+          type: string
+          const: alive
+        timestamp:
+          type: string
+          format: date-time
+    Readiness:
+      type: object
+      required: [status, timestamp, checks, degraded]
+      properties:
+        status:
+          type: string
+          enum: [ready, not-ready]
+        timestamp:
+          type: string
+          format: date-time
+        checks:
+          type: object
+          properties:
+            mongodb:
+              type: string
+              enum: [ready, not-ready]
+            redis:
+              type: string
+              enum: [ready, degraded, optional-disabled]
+            queue:
+              type: string
+              enum: [ready, degraded, optional-disabled]
+        degraded:
+          type: boolean
+    CsrfTokenResponse:
+      type: object
+      required: [statusCode, success, data, message]
+      properties:
+        statusCode:
+          type: integer
+          const: 200
+        success:
+          type: boolean
+          const: true
+        data:
+          type: object
+          required: [csrfToken]
+          properties:
+            csrfToken:
+              type: string
+        message:
+          type: string
+    RegisterUserRequest:
+      type: object
+      required: [fullName, username, email, password, avatar]
+      properties:
+        fullName:
+          type: string
+        username:
+          type: string
+          pattern: "^[a-z0-9_]{3,30}$"
+        email:
+          type: string
+          format: email
+        password:
+          type: string
+          format: password
+          minLength: 8
+          maxLength: 72
+        avatar:
+          type: string
+          format: binary
+        coverImage:
+          type: string
+          format: binary
+    LoginRequest:
+      type: object
+      required: [password]
+      properties:
+        email:
+          type: string
+          format: email
+        username:
+          type: string
+        password:
+          type: string
+          format: password
+      description: Provide email or username together with password.
+    User:
+      type: object
+      properties:
+        _id:
+          $ref: "#/components/schemas/ObjectId"
+        username:
+          type: string
+        email:
+          type: string
+          format: email
+        fullName:
+          type: string
+        avatar:
+          type: string
+          format: uri
+        coverImage:
+          type: [string, "null"]
+          format: uri
+        createdAt:
+          type: string
+          format: date-time
+      description: Passwords and refresh-token material are never returned.
+    UserResponse:
+      type: object
+      required: [statusCode, success, message, data]
+      properties:
+        statusCode:
+          type: integer
+        success:
+          type: boolean
+          const: true
+        message:
+          type: string
+        data:
+          $ref: "#/components/schemas/User"
+    Video:
+      type: object
+      properties:
+        _id:
+          $ref: "#/components/schemas/ObjectId"
+        title:
+          type: string
+        description:
+          type: string
+        duration:
+          type: number
+        views:
+          type: integer
+        isPublished:
+          type: boolean
+        videoFile:
+          type: [string, "null"]
+          format: uri
+        thumbnail:
+          type: [string, "null"]
+          format: uri
+        hlsPlaybackUrl:
+          type: [string, "null"]
+          description: HLS master-playlist path; may be relative to the API origin.
+        owner:
+          $ref: "#/components/schemas/User"
+        createdAt:
+          type: string
+          format: date-time
+      description: Processing internals and storage credentials are not exposed in public video responses.
+    Pagination:
+      type: object
+      properties:
+        page:
+          type: integer
+        limit:
+          type: integer
+        totalVideos:
+          type: integer
+        totalPages:
+          type: integer
+        hasNextPage:
+          type: boolean
+        hasPreviousPage:
+          type: boolean
+        mode:
+          type: string
+          enum: [offset, cursor]
+        nextCursor:
+          type: [string, "null"]
+    VideoListResponse:
+      type: object
+      required: [statusCode, success, message, data]
+      properties:
+        statusCode:
+          type: integer
+          const: 200
+        success:
+          type: boolean
+          const: true
+        message:
+          type: string
+        data:
+          type: object
+          properties:
+            videos:
+              type: array
+              items:
+                $ref: "#/components/schemas/Video"
+            pagination:
+              $ref: "#/components/schemas/Pagination"
+    VideoResponse:
+      type: object
+      required: [statusCode, success, message, data]
+      properties:
+        statusCode:
+          type: integer
+          const: 200
+        success:
+          type: boolean
+          const: true
+        message:
+          type: string
+        data:
+          $ref: "#/components/schemas/Video"
+    VideoUploadRequest:
+      type: object
+      required: [title, description, video]
+      properties:
+        title:
+          type: string
+          minLength: 1
+          maxLength: 200
+        description:
+          type: string
+          minLength: 1
+          maxLength: 5000
+        video:
+          type: string
+          format: binary
+          description: Video file; duration, dimensions and source size are validated.
+    ProcessingStatusValue:
+      type: string
+      enum: [UNPROCESSED, QUEUED, PROCESSING, SIMULATED, READY, FAILED]
+    ProcessingAcceptedResponse:
+      type: object
+      required: [statusCode, success, message, data]
+      properties:
+        statusCode:
+          type: integer
+          const: 202
+        success:
+          type: boolean
+          const: true
+        message:
+          type: string
+        data:
+          type: object
+          required: [videoId, status, progress, processingVersion, queuePending]
+          properties:
+            videoId:
+              $ref: "#/components/schemas/ObjectId"
+            status:
+              $ref: "#/components/schemas/ProcessingStatusValue"
+            progress:
+              type: integer
+              minimum: 0
+              maximum: 100
+            processingVersion:
+              type: integer
+              minimum: 1
+            duplicate:
+              type: boolean
+            queuePending:
+              type: boolean
+    ProcessingStatusResponse:
+      type: object
+      required: [statusCode, success, message, data]
+      properties:
+        statusCode:
+          type: integer
+          const: 200
+        success:
+          type: boolean
+          const: true
+        message:
+          type: string
+        data:
+          type: object
+          properties:
+            videoId:
+              $ref: "#/components/schemas/ObjectId"
+            status:
+              $ref: "#/components/schemas/ProcessingStatusValue"
+            progress:
+              type: integer
+              minimum: 0
+              maximum: 100
+            processingVersion:
+              type: integer
+            startedAt:
+              type: [string, "null"]
+              format: date-time
+            completedAt:
+              type: [string, "null"]
+              format: date-time
+            error:
+              type: [string, "null"]
+            queueIntent:
+              type: [string, "null"]
+              enum: [PENDING, SUBMITTED, COMPLETED, FAILED, null]
+    ContentRequest:
+      type: object
+      required: [content]
+      properties:
+        content:
+          type: string
+          minLength: 1
+          maxLength: 2000
+    PlaylistRequest:
+      type: object
+      properties:
+        name:
+          type: string
+          minLength: 1
+          maxLength: 100
+        description:
+          type: string
+          maxLength: 1000
+      minProperties: 1

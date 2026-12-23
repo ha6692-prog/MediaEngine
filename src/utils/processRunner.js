@@ -25,6 +25,13 @@ export const abortActiveProcesses = () => {
     for (const child of activeProcesses) {
         if (child.exitCode === null && child.signalCode === null) {
             child.kill();
+            const killTimer = setTimeout(() => {
+                if (child.exitCode === null && child.signalCode === null) {
+                    child.kill("SIGKILL");
+                }
+            }, 500);
+            killTimer.unref();
+            child.once("close", () => clearTimeout(killTimer));
         }
     }
 };

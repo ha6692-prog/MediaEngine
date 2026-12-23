@@ -2,10 +2,11 @@ import "dotenv/config";
 
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
-import { copyFile, mkdir, mkdtemp, rm } from "node:fs/promises";
+import { access, copyFile, mkdir, mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
+const hlsStorageIds = [];
 const testDirectory = await mkdtemp(
     join(tmpdir(), "mediaengine-video-media-test-")
 );
@@ -83,10 +84,13 @@ const main = async () => {
         getVideoMetadata
     }, {
         processVideoMedia
+    }, {
+        getLocalHlsFile
     }] = await Promise.all([
         import("../src/utils/processRunner.js"),
         import("../src/services/ffmpeg.service.js"),
-        import("../src/services/videoMediaProcessing.service.js")
+        import("../src/services/videoMediaProcessing.service.js"),
+        import("../src/services/hlsStorage.service.js")
     ]);
 
     await runFFmpeg(["-version"]);
@@ -117,6 +121,7 @@ const main = async () => {
         },
         { storage }
     );
+    hlsStorageIds.push(processed.hlsStorageId);
     assert.ok(processed.hlsPlaybackUrl?.endsWith("/hls/master.m3u8"));
     assert.ok(processed.hlsStorageId);
     assert.ok(processed.hlsVariants.length >= 1);
@@ -169,6 +174,7 @@ const main = async () => {
         },
         { storage }
     );
+    hlsStorageIds.push(smallProcessed.hlsStorageId);
     assert.equal(smallProcessed.videoVariants.length, 1);
     const smallVariant = smallProcessed.videoVariants[0];
     const smallMetadata = await getVideoMetadata(
@@ -179,9 +185,45 @@ const main = async () => {
     assert.equal(smallMetadata.hasAudio, false);
     assert.ok(smallMetadata.width <= 320 && smallMetadata.height <= 240);
 
+    const failedVideoId = "333333333333333333333333";
+    const failedOwnerId = randomUUID();
+    const failedStorageId =
+        `${failedVideoId}-v1-${failedOwnerId}`;
+    hlsStorageIds.push(failedStorageId);
+    const failedStorage = new ControlledStorage(
+        join(testDirectory, "failed-controlled-storage")
+    );
+    const failingStorage = {
+        downloadSource: (video, signal) =>
+            failedStorage.downloadSource(video, signal),
+        upload: async (filePath, resourceType) => {
+            if (resourceType === "image") {
+                throw new Error("Injected thumbnail storage outage");
+            }
+            return failedStorage.upload(filePath, resourceType);
+        },
+        delete: (publicId, resourceType) =>
+            failedStorage.delete(publicId, resourceType)
+    };
+    await assert.rejects(
+        processVideoMedia(
+            { _id: failedVideoId, fixturePath: sourcePath },
+            {
+                storage: failingStorage,
+                processingVersion: 1,
+                ownerId: failedOwnerId
+            }
+        ),
+        /Video processing failed/
+    );
+    assert.equal(failedStorage.assets.size, 0);
+    await assert.rejects(
+        access(getLocalHlsFile(failedStorageId, "master.m3u8"))
+    );
     console.log("PASS - Real FFmpeg generated and FFprobe validated 360p/480p/720p variants");
     console.log("PASS - Variants preserve aspect ratio and do not upscale smaller sources");
     console.log("PASS - Real thumbnail generation and video/audio metadata extraction");
+    console.log("PASS - Injected storage failure removes uploaded variants and staged HLS output");
 };
 
 try {
@@ -190,5 +232,10 @@ try {
     console.error(`Video media integration tests failed: ${error.message}`);
     process.exitCode = 1;
 } finally {
+    const { deleteLocalHls } =
+        await import("../src/services/hlsStorage.service.js");
+    await Promise.all(
+        hlsStorageIds.map((storageId) => deleteLocalHls(storageId))
+    );
     await rm(testDirectory, { recursive: true, force: true });
 }

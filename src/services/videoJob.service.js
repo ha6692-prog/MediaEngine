@@ -12,7 +12,7 @@ const PROCESSING_FIELDS =
     "+processingStatus +processingProgress +processingVersion " +
     "+processingJobId +processingError +processingStartedAt " +
     "+processingCompletedAt +sourceVideoUrl +processingOwner " +
-    "+processingLeaseExpiresAt";
+    "+processingLeaseExpiresAt +processingIntent";
 const JOB_NAME = "process-video";
 const MAX_ENQUEUE_COLLISIONS = 3;
 
@@ -193,6 +193,36 @@ const returnExistingSubmission = async (queue, video, sourceVideoUrl) => {
             { jobId: data.processingJobId }
         );
         recordQueueJobEvent("waiting");
+    } else if (job && isActiveStatus(video.processingStatus)) {
+        const state = await job.getState();
+        if (state === "failed") {
+            await job.retry("failed", {
+                resetAttemptsMade: true,
+                resetAttemptsStarted: true
+            });
+            recordQueueJobEvent("waiting");
+        }
+    }
+    if (isActiveStatus(video.processingStatus)) {
+        await Video.updateOne(
+            {
+                _id: video._id,
+                processingVersion,
+                processingJobId: data.processingJobId,
+                processingStatus: video.processingStatus
+            },
+            {
+                $set: {
+                    "processingIntent.status": "PENDING",
+                    "processingIntent.nextAttemptAt": new Date(
+                        Date.now() + 30_000
+                    ),
+                    "processingIntent.lastSubmittedAt": new Date()
+                },
+                $inc: { "processingIntent.attempts": 1 }
+            },
+            { runValidators: true }
+        ).exec();
     }
 
     return {
@@ -213,7 +243,15 @@ export const enqueueVideoProcessing = async (
     const queueOptions = options.prefix === undefined
         ? {}
         : { prefix: options.prefix };
-    const queue = await getVideoQueue(queueOptions);
+    if (
+        queueOptions.prefix !== undefined
+        && (
+            typeof queueOptions.prefix !== "string"
+            || queueOptions.prefix.trim().length === 0
+        )
+    ) {
+        throw new TypeError("BullMQ queue prefix must be a non-empty string");
+    }
 
     for (let collision = 0; collision < MAX_ENQUEUE_COLLISIONS; collision += 1) {
         const video = await readProcessingVideo(normalizedVideoId);
@@ -233,6 +271,7 @@ export const enqueueVideoProcessing = async (
         if (isActiveStatus(status) || (
             status === VIDEO_PROCESSING_STATUS.SIMULATED && sameSource
         )) {
+            const queue = await getVideoQueue(queueOptions);
             return returnExistingSubmission(queue, video, normalizedSourceUrl);
         }
 
@@ -270,7 +309,16 @@ export const enqueueVideoProcessing = async (
                     processingStartedAt: null,
                     processingCompletedAt: null,
                     processingOwner: null,
-                    processingLeaseExpiresAt: null
+                    processingLeaseExpiresAt: null,
+                    processingIntent: {
+                        status: "PENDING",
+                        processingVersion: nextVersion,
+                        processingJobId,
+                        createdAt: new Date(),
+                        lastSubmittedAt: null,
+                        nextAttemptAt: null,
+                        attempts: 0
+                    }
                 }
             },
             { runValidators: true }
@@ -290,12 +338,31 @@ export const enqueueVideoProcessing = async (
         });
 
         try {
+            const queue = await getVideoQueue(queueOptions);
             const job = await queue.add(
                 JOB_NAME,
                 data,
                 { jobId: processingJobId }
             );
             recordQueueJobEvent("waiting");
+            await Video.updateOne(
+                {
+                    _id: normalizedVideoId,
+                    processingVersion: nextVersion,
+                    processingJobId,
+                    processingStatus: VIDEO_PROCESSING_STATUS.QUEUED
+                },
+                {
+                    $set: {
+                        "processingIntent.lastSubmittedAt": new Date(),
+                        "processingIntent.nextAttemptAt": new Date(
+                            Date.now() + 30_000
+                        )
+                    },
+                    $inc: { "processingIntent.attempts": 1 }
+                },
+                { runValidators: true }
+            ).exec();
             return {
                 job,
                 jobId: processingJobId,
@@ -305,6 +372,11 @@ export const enqueueVideoProcessing = async (
             };
         } catch (error) {
             try {
+                const attempt = (video.processingIntent?.attempts ?? 0) + 1;
+                const retryDelay = Math.min(
+                    60_000,
+                    1_000 * 2 ** Math.min(attempt, 6)
+                );
                 await Video.updateOne(
                     {
                         _id: normalizedVideoId,
@@ -315,17 +387,18 @@ export const enqueueVideoProcessing = async (
                     },
                     {
                         $set: {
-                            processingStatus: VIDEO_PROCESSING_STATUS.UNPROCESSED,
-                            processingProgress: 0,
-                            processingJobId: null,
-                            processingError: null
-                        }
+                            "processingIntent.status": "PENDING",
+                            "processingIntent.nextAttemptAt": new Date(
+                                Date.now() + retryDelay
+                            )
+                        },
+                        $inc: { "processingIntent.attempts": 1 }
                     }
                 ).exec();
             } catch (rollbackError) {
                 throw new AggregateError(
                     [error, rollbackError],
-                    "Could not submit video job or restore its queued state"
+                    "Could not submit video job or schedule its durable retry"
                 );
             }
 

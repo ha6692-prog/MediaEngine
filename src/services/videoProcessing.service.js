@@ -98,12 +98,13 @@ const tryClaimVideoProcessing = async (jobData, ownerId) => {
     return { kind: "retry-claim" };
 };
 
-export const claimVideoProcessing = async (jobData, ownerId) => {
+export const claimVideoProcessing = async (jobData, ownerId, { signal } = {}) => {
     if (typeof ownerId !== "string" || !ownerId.trim()) {
         throw new TypeError("Processing owner must be a non-empty string");
     }
 
     while (true) {
+        signal?.throwIfAborted();
         const result = await tryClaimVideoProcessing(jobData, ownerId);
         if (result.kind !== "busy" && result.kind !== "retry-claim") {
             return result;
@@ -115,7 +116,7 @@ export const claimVideoProcessing = async (jobData, ownerId) => {
                 Math.max(50, result.leaseExpiry - Date.now())
             )
             : 50;
-        await delay(waitMs);
+        await delay(waitMs, undefined, { signal });
     }
 };
 
@@ -137,6 +138,7 @@ export const updateVideoProcessingProgress = async (
             processingJobId: jobData.processingJobId,
             processingStatus: VIDEO_PROCESSING_STATUS.PROCESSING,
             processingOwner: ownerId,
+            processingLeaseExpiresAt: { $gt: now },
             processingProgress: { $lte: progress }
         },
         {
@@ -187,7 +189,8 @@ export const completeVideoProcessing = async (
             processingVersion: jobData.processingVersion,
             processingJobId: jobData.processingJobId,
             processingStatus: VIDEO_PROCESSING_STATUS.PROCESSING,
-            processingOwner: ownerId
+            processingOwner: ownerId,
+            processingLeaseExpiresAt: { $gt: now }
         },
         {
             $set: {
@@ -229,6 +232,7 @@ export const recordVideoProcessingFailure = async (
     error,
     terminal
 ) => {
+    const now = new Date();
     const update = await Video.updateOne(
         {
             _id: jobData.videoId,
@@ -236,7 +240,8 @@ export const recordVideoProcessingFailure = async (
             processingVersion: jobData.processingVersion,
             processingJobId: jobData.processingJobId,
             processingStatus: VIDEO_PROCESSING_STATUS.PROCESSING,
-            processingOwner: ownerId
+            processingOwner: ownerId,
+            processingLeaseExpiresAt: { $gt: now }
         },
         {
             $set: terminal

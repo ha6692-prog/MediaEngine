@@ -29,6 +29,20 @@ if (
 }
 
 const databaseName = process.env.MONGODB_DB_NAME?.trim() || DB_NAME;
+const queueCommandTimeoutValue =
+    process.env.QUEUE_REDIS_COMMAND_TIMEOUT_MS?.trim();
+export const QUEUE_REDIS_COMMAND_TIMEOUT_MS = queueCommandTimeoutValue
+    ? Number(queueCommandTimeoutValue)
+    : 30_000;
+if (
+    !Number.isSafeInteger(QUEUE_REDIS_COMMAND_TIMEOUT_MS)
+    || QUEUE_REDIS_COMMAND_TIMEOUT_MS < 1_000
+    || QUEUE_REDIS_COMMAND_TIMEOUT_MS > 120_000
+) {
+    throw new RangeError(
+        "QUEUE_REDIS_COMMAND_TIMEOUT_MS must be an integer from 1000 to 120000"
+    );
+}
 export const QUEUE_REDIS_URL = process.env.QUEUE_REDIS_URL?.trim()
     || process.env.REDIS_URL?.trim()
     || "redis://127.0.0.1:6379";
@@ -65,6 +79,7 @@ export const createQueueProducerConnection = () =>
         new IORedis(QUEUE_REDIS_URL, {
             lazyConnect: true,
             connectTimeout: 1_000,
+            commandTimeout: QUEUE_REDIS_COMMAND_TIMEOUT_MS,
             maxRetriesPerRequest: 0,
             enableOfflineQueue: false,
             retryStrategy: (attempt) =>
@@ -78,6 +93,7 @@ export const createQueueWorkerConnection = () =>
         new IORedis(QUEUE_REDIS_URL, {
             lazyConnect: true,
             connectTimeout: 5_000,
+            commandTimeout: QUEUE_REDIS_COMMAND_TIMEOUT_MS,
             maxRetriesPerRequest: null,
             retryStrategy: (attempt) =>
                 Math.min(100 * 2 ** Math.min(attempt, 6), 5_000)

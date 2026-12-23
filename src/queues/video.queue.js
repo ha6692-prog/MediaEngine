@@ -16,6 +16,16 @@ let queueInitialization;
 let queueResources;
 let initializationPrefix;
 
+const withTimeout = (operation, timeoutMs, message) => {
+    let timer;
+    return Promise.race([
+        Promise.resolve().then(operation),
+        new Promise((_, reject) => {
+            timer = setTimeout(() => reject(new Error(message)), timeoutMs);
+        })
+    ]).finally(() => clearTimeout(timer));
+};
+
 const waitForQueueReady = async (queue) => {
     let timeout;
     try {
@@ -44,15 +54,11 @@ const closeQueueResources = async ({ queue, connection }, force = false) => {
 
     if (queue) {
         try {
-            await Promise.race([
-                queue.close(),
-                new Promise((_, reject) =>
-                    setTimeout(
-                        () => reject(new Error("BullMQ queue close timed out")),
-                        5_000
-                    )
-                )
-            ]);
+            await withTimeout(
+                () => queue.close(),
+                5_000,
+                "BullMQ queue close timed out"
+            );
         } catch (error) {
             errors.push(error);
         }
@@ -60,7 +66,11 @@ const closeQueueResources = async ({ queue, connection }, force = false) => {
 
     if (connection.status !== "end") {
         try {
-            await connection.quit();
+            await withTimeout(
+                () => connection.quit(),
+                5_000,
+                "BullMQ producer Redis shutdown timed out"
+            );
         } catch (error) {
             connection.disconnect();
             errors.push(error);

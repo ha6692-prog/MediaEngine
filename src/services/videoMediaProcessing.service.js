@@ -191,7 +191,13 @@ export const discardProcessedVideoMedia = async (
 
 export const processVideoMedia = async (
     video,
-    { onProgress, signal, storage = cloudinaryStorage } = {}
+    {
+        onProgress,
+        signal,
+        storage = cloudinaryStorage,
+        processingVersion,
+        ownerId
+    } = {}
 ) => {
     validateStorageAdapter(storage);
     let source;
@@ -285,7 +291,10 @@ export const processVideoMedia = async (
         });
         const storedHls = await storeLocalHls(
             String(video._id),
-            hlsResult.directory
+            hlsResult.directory,
+            processingVersion === undefined && ownerId === undefined
+                ? undefined
+                : { processingVersion, ownerId }
         );
         hlsStorageId = storedHls.storageId;
         thumbnailPath = await generateThumbnail(source.path, { signal });

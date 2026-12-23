@@ -46,11 +46,19 @@ export const submitProcessingIntent = async ({
 
     try {
         const queue = await getVideoQueue();
-        const job = await queue.add(
-            "process-video",
-            data,
-            { jobId: data.processingJobId }
-        );
+        let job = await queue.getJob(data.processingJobId);
+        if (job && await job.getState() === "failed") {
+            await job.retry("failed", {
+                resetAttemptsMade: true,
+                resetAttemptsStarted: true
+            });
+        } else if (!job) {
+            job = await queue.add(
+                "process-video",
+                data,
+                { jobId: data.processingJobId }
+            );
+        }
         recordQueueJobEvent("waiting");
         await Video.updateOne(
             filter,

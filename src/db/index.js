@@ -27,12 +27,19 @@ const connectDB = async () => {
         500,
         60000
       ),
+      waitQueueTimeoutMS: parseBoundedTimeout(
+        "MONGODB_WAIT_QUEUE_TIMEOUT_MS",
+        5000,
+        500,
+        60000
+      ),
       socketTimeoutMS: parseBoundedTimeout(
         "MONGODB_SOCKET_TIMEOUT_MS",
         30000,
         1000,
         300000
-      )
+      ),
+      bufferCommands: false
     });
 
     databaseLogger.info({

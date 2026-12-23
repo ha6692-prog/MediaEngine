@@ -36,6 +36,16 @@ import {
 const workerConnections = new WeakMap();
 const activeProcessingControllers = new Set();
 
+const withTimeout = (operation, timeoutMs, message) => {
+    let timer;
+    return Promise.race([
+        Promise.resolve().then(operation),
+        new Promise((_, reject) => {
+            timer = setTimeout(() => reject(new Error(message)), timeoutMs);
+        })
+    ]).finally(() => clearTimeout(timer));
+};
+
 export const processVideoJob = async (
     job,
     { simulate, processor, signal } = {}
@@ -58,7 +68,7 @@ export const processVideoJob = async (
     }
 
     const ownerId = randomUUID();
-    const claim = await claimVideoProcessing(jobData, ownerId);
+    const claim = await claimVideoProcessing(jobData, ownerId, { signal });
     if (claim.kind === "stale") {
         return { status: "stale", simulated: false };
     }
@@ -122,7 +132,9 @@ export const processVideoJob = async (
 
         const processingOptions = {
             onProgress: writeProgress,
-            signal: processingController.signal
+            signal: processingController.signal,
+            processingVersion: jobData.processingVersion,
+            ownerId
         };
         try {
             mediaResult = useSimulation
@@ -179,8 +191,11 @@ export const processVideoJob = async (
         if (mediaResult && !completionAttempted) {
             try {
                 await discardProcessedVideoMedia(mediaResult);
-            } catch {
-                console.error("Could not remove uncommitted processed media");
+            } catch (cleanupError) {
+                jobLogger.error({
+                    event: "uncommitted_media_cleanup_failed",
+                    errorCode: cleanupError?.code
+                }, "Could not remove uncommitted processed media");
             }
         }
         if (error instanceof ProcessingOwnershipLostError) {
@@ -276,8 +291,9 @@ export const createVideoWorker = (options = {}) => {
     try {
         worker = new Worker(
             VIDEO_QUEUE_NAME,
-            (job) => processVideoJob(job, { simulate, processor }),
-            { connection, prefix, concurrency }
+            (job, _token, signal) =>
+                processVideoJob(job, { simulate, processor, signal }),
+            { connection, prefix, concurrency, maxStalledCount: 3 }
         );
         workerConnections.set(worker, connection);
         const workerLogger = childLogger({
@@ -334,7 +350,11 @@ export const closeVideoWorker = async (worker) => {
 
     if (connection && connection.status !== "end") {
         try {
-            await connection.quit();
+            await withTimeout(
+                () => connection.quit(),
+                5_000,
+                "BullMQ worker Redis shutdown timed out"
+            );
         } catch (error) {
             connection.disconnect();
             errors.push(error);

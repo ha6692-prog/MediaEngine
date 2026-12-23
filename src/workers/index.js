@@ -15,6 +15,7 @@ import {
     closeVideoQueue
 } from "../queues/video.queue.js";
 import { getVideoQueue } from "../queues/video.queue.js";
+import { QUEUE_STARTUP_TIMEOUT_MS } from "../config/queue.config.js";
 import { childLogger } from "../utils/logger.js";
 import { setQueueJobGauge } from "../utils/metrics.js";
 import { METRICS_SAMPLE_INTERVAL_MS } from "../config/observability.config.js";
@@ -28,6 +29,16 @@ let shuttingDown = false;
 let shutdownPromise;
 let metricsTimer;
 
+const withTimeout = (operation, timeoutMs, message) => {
+    let timer;
+    return Promise.race([
+        Promise.resolve().then(operation),
+        new Promise((_, reject) => {
+            timer = setTimeout(() => reject(new Error(message)), timeoutMs);
+        })
+    ]).finally(() => clearTimeout(timer));
+};
+
 const shutdown = (signal) => {
     shuttingDown = true;
     if (!shutdownPromise) {
@@ -39,28 +50,32 @@ const shutdown = (signal) => {
             }, "Stopping video worker");
             const errors = [];
             clearInterval(reconciliationTimer);
+            const workerClosePromise = closeVideoWorker(worker).catch((error) => {
+                errors.push(error);
+            });
             if (reconciliationPromise) {
                 try {
-                    await reconciliationPromise;
+                    await withTimeout(
+                        () => reconciliationPromise,
+                        10_000,
+                        "Intent reconciliation did not stop in time"
+                    );
                 } catch (error) {
                     errors.push(error);
                 }
             }
-            try {
-                await closeVideoWorker(worker);
-            } catch (error) {
-                errors.push(error);
-            }
+            await workerClosePromise;
             try {
                 await closeVideoQueue();
             } catch (error) {
                 errors.push(error);
             }
             try {
-                await Promise.race([
-                    mongoose.disconnect(),
-                    new Promise((resolve) => setTimeout(resolve, 5_000))
-                ]);
+                await withTimeout(
+                    () => mongoose.disconnect(),
+                    5_000,
+                    "MongoDB shutdown timed out"
+                );
             } catch (error) {
                 errors.push(error);
             }
@@ -90,7 +105,11 @@ try {
     await connectDB();
     if (!shuttingDown) {
         worker = createVideoWorker();
-        await worker.waitUntilReady();
+        await withTimeout(
+            () => worker.waitUntilReady(),
+            QUEUE_STARTUP_TIMEOUT_MS,
+            `BullMQ worker did not become ready within ${QUEUE_STARTUP_TIMEOUT_MS}ms`
+        );
         const reconcile = () => {
             if (reconciliationPromise) return;
             reconciliationPromise = reconcilePendingVideoIntents()

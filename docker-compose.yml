@@ -24,3 +24,8 @@ services:
       - noeviction
     ports:
       - "6380:6379"
+    volumes:
+      - redis-queue-data:/data
+
+volumes:
+  redis-queue-data:

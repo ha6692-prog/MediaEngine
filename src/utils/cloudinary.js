@@ -9,6 +9,20 @@ cloudinary.config({
     api_secret: process.env.CLOUDINARY_API_SECRET
 });
 
+const storageTimeoutValue = process.env.MEDIA_STORAGE_TIMEOUT_MS?.trim();
+const MEDIA_STORAGE_TIMEOUT_MS = storageTimeoutValue
+    ? Number(storageTimeoutValue)
+    : 60_000;
+if (
+    !Number.isSafeInteger(MEDIA_STORAGE_TIMEOUT_MS)
+    || MEDIA_STORAGE_TIMEOUT_MS < 1_000
+    || MEDIA_STORAGE_TIMEOUT_MS > 300_000
+) {
+    throw new RangeError(
+        "MEDIA_STORAGE_TIMEOUT_MS must be an integer from 1000 to 300000"
+    );
+}
+
 export const uploadOnCloudinary = async (
     localFilePath,
     { accessMode = "upload" } = {}
@@ -24,7 +38,8 @@ export const uploadOnCloudinary = async (
         // Auto-detect the resource type so images and videos are supported.
         return await cloudinary.uploader.upload(localFilePath, {
             resource_type: "auto",
-            type: accessMode
+            type: accessMode,
+            timeout: MEDIA_STORAGE_TIMEOUT_MS
         });
     } catch (error) {
         // Log only the error category so credentials or request details aren't exposed.
@@ -85,7 +100,8 @@ export const deleteFromCloudinary = async (
     try {
         return await cloudinary.uploader.destroy(publicId, {
             resource_type: resourceType,
-            type: accessMode
+            type: accessMode,
+            timeout: MEDIA_STORAGE_TIMEOUT_MS
         });
     } catch (error) {
         console.error(

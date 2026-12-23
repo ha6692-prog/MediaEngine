@@ -1,0 +1,9 @@
+{
+  "status": "skipped",
+  "scenario": "redis-enabled-detail",
+  "redisMode": "enabled",
+  "path": "/api/v1/videos/6b271a7fb000000000000b4c",
+  "connections": 10,
+  "repetition": 1,
+  "reason": "Cache Redis is not ready"
+}

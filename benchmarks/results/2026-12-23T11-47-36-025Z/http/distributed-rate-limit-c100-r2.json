@@ -1,0 +1,9 @@
+{
+  "status": "skipped",
+  "scenario": "distributed-rate-limit",
+  "redisMode": "shared-two-api-instances",
+  "path": "/api/v1/videos?page=1&limit=10",
+  "connections": 100,
+  "repetition": 2,
+  "reason": "Rate-limit comparison requires reachable shared Redis"
+}

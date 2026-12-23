@@ -1,0 +1,4 @@
+{
+  "status": "skipped",
+  "reason": "Queue Redis unavailable: Connection is closed."
+}

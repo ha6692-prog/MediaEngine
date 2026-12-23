@@ -1,0 +1,25 @@
+{
+  "status": "skipped",
+  "reason": "Queue Redis unavailable: Connection is closed.",
+  "workload": {
+    "fixture": {
+      "path": "benchmarks/results/2026-12-23T11-47-36-025Z/processing/fixture/stage26-synthetic.mp4",
+      "sizeBytes": 509062,
+      "sha256": "8e3df4bc27a6749ff50e44d33aa42043aa772ede69212620eb06e03e11b636ae",
+      "durationSeconds": 2,
+      "resolution": "640x360",
+      "frameRate": 30,
+      "audio": "440Hz sine, 44100Hz",
+      "settings": {
+        "videoCodec": "libx264",
+        "preset": "ultrafast",
+        "crf": 23,
+        "threads": 1,
+        "audioCodec": "aac",
+        "audioBitrate": "128k"
+      }
+    },
+    "concurrency": 2,
+    "jobCount": 4
+  }
+}

@@ -1,0 +1,9 @@
+{
+  "status": "skipped",
+  "scenario": "redis-outage-detail",
+  "redisMode": "outage",
+  "path": "/api/v1/videos/6b271a7fb000000000000b4c",
+  "connections": 100,
+  "repetition": 2,
+  "reason": "Video detail is omitted in Redis outage mode."
+}

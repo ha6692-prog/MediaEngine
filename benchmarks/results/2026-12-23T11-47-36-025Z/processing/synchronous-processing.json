@@ -1,0 +1,53 @@
+{
+  "status": "measured",
+  "workload": {
+    "repetitions": 3,
+    "fixture": {
+      "path": "benchmarks/results/2026-12-23T11-47-36-025Z/processing/fixture/stage26-synthetic.mp4",
+      "sizeBytes": 509062,
+      "sha256": "8e3df4bc27a6749ff50e44d33aa42043aa772ede69212620eb06e03e11b636ae",
+      "durationSeconds": 2,
+      "resolution": "640x360",
+      "frameRate": 30,
+      "audio": "440Hz sine, 44100Hz",
+      "settings": {
+        "videoCodec": "libx264",
+        "preset": "ultrafast",
+        "crf": 23,
+        "threads": 1,
+        "audioCodec": "aac",
+        "audioBitrate": "128k"
+      }
+    }
+  },
+  "synchronousProcessingMs": {
+    "count": 3,
+    "average": 1005.1884333333333,
+    "p50": 866.0153,
+    "p95": 1297.0747,
+    "p99": 1297.0747,
+    "min": 852.4752999999996,
+    "max": 1297.0747
+  },
+  "runs": [
+    {
+      "repetition": 1,
+      "durationMs": 1297.0747,
+      "videoVariantCount": 1,
+      "hlsVariantCount": 1
+    },
+    {
+      "repetition": 2,
+      "durationMs": 866.0153,
+      "videoVariantCount": 1,
+      "hlsVariantCount": 1
+    },
+    {
+      "repetition": 3,
+      "durationMs": 852.4752999999996,
+      "videoVariantCount": 1,
+      "hlsVariantCount": 1
+    }
+  ],
+  "comparisonNote": "Direct local-media processing; not an HTTP latency measurement."
+}

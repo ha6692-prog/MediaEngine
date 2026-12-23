@@ -1,0 +1,31 @@
+{
+  "runId": "2026-12-23T11-26-12-382Z",
+  "startedAt": "2026-12-23T11:26:14.361Z",
+  "workload": {
+    "dataset": {
+      "database": "videotube_benchmark",
+      "users": 100,
+      "videos": 10000
+    },
+    "connections": [
+      10,
+      50,
+      100
+    ],
+    "warmupSeconds": 1,
+    "durationSeconds": 1,
+    "repetitions": 1,
+    "pipelining": 1
+  },
+  "host": {
+    "platform": "win32",
+    "architecture": "x64",
+    "osRelease": "10.0.26300",
+    "cpuModel": "AMD Ryzen 7 7840HS w/ Radeon 780M Graphics     ",
+    "logicalCpus": 16,
+    "totalMemoryBytes": 16415322112,
+    "nodeVersion": "v22.14.0"
+  },
+  "outputDirectory": "benchmarks/results/2026-12-23T11-26-12-382Z",
+  "note": "Raw runs are immutable. Re-running creates a new timestamped directory."
+}

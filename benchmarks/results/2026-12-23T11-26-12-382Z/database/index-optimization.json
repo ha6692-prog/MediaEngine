@@ -1,0 +1,50 @@
+{
+  "status": "measured",
+  "database": "videotube_benchmark",
+  "videoCount": 10000,
+  "workload": {
+    "filter": {
+      "isPublished": true
+    },
+    "sort": {
+      "createdAt": -1,
+      "_id": -1
+    },
+    "limit": 10,
+    "warmupIterations": 3,
+    "repetitions": 30,
+    "beforeHint": {
+      "$natural": 1
+    },
+    "afterHint": "published_createdAt_id"
+  },
+  "before": {
+    "repetitions": 30,
+    "averageMs": 11.719380000000017,
+    "p50Ms": 10.376800000000003,
+    "p95Ms": 18.05580000000009,
+    "p99Ms": 19.233200000000124,
+    "docsExamined": 10000,
+    "keysExamined": 0,
+    "executionTimeMillis": 17
+  },
+  "after": {
+    "repetitions": 30,
+    "averageMs": 0.9694500000000364,
+    "p50Ms": 0.8909999999996217,
+    "p95Ms": 1.402100000000246,
+    "p99Ms": 1.7312000000001717,
+    "docsExamined": 10,
+    "keysExamined": 10,
+    "executionTimeMillis": 0
+  },
+  "host": {
+    "platform": "win32",
+    "architecture": "x64",
+    "osRelease": "10.0.26300",
+    "cpuModel": "AMD Ryzen 7 7840HS w/ Radeon 780M Graphics     ",
+    "logicalCpus": 16,
+    "totalMemoryBytes": 16415322112,
+    "nodeVersion": "v22.14.0"
+  }
+}

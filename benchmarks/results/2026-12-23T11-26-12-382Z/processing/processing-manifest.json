@@ -1,0 +1,42 @@
+{
+  "runId": "2026-12-23T11-26-12-382Z",
+  "fixture": {
+    "path": "benchmarks/results/2026-12-23T11-26-12-382Z/processing/fixture/stage26-synthetic.mp4",
+    "sizeBytes": 509062,
+    "sha256": "8e3df4bc27a6749ff50e44d33aa42043aa772ede69212620eb06e03e11b636ae",
+    "durationSeconds": 2,
+    "resolution": "640x360",
+    "frameRate": 30,
+    "audio": "440Hz sine, 44100Hz",
+    "settings": {
+      "videoCodec": "libx264",
+      "preset": "ultrafast",
+      "crf": 23,
+      "threads": 1,
+      "audioCodec": "aac",
+      "audioBitrate": "128k"
+    }
+  },
+  "workload": {
+    "synchronousRepetitions": 3,
+    "workerConcurrency": 2,
+    "backgroundJobCount": 4,
+    "asyncUploadCount": 3,
+    "backgroundHttpDurationSeconds": 1,
+    "warmupSeconds": 1
+  },
+  "host": {
+    "platform": "win32",
+    "architecture": "x64",
+    "osRelease": "10.0.26300",
+    "cpuModel": "AMD Ryzen 7 7840HS w/ Radeon 780M Graphics     ",
+    "logicalCpus": 16,
+    "totalMemoryBytes": 16415322112,
+    "nodeVersion": "v22.14.0"
+  },
+  "limits": [
+    "Cloudinary-dependent HTTP upload measurements require credentials.",
+    "Worker Redis measurements require reachable QUEUE_REDIS_URL.",
+    "Worker recovery injects an attempt failure; it is not a process-kill test."
+  ]
+}

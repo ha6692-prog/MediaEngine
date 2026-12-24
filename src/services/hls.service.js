@@ -11,10 +11,7 @@ import { join } from "node:path";
 
 import {
     FFMPEG_RESOLUTIONS,
-    FFMPEG_THREADS,
     FFMPEG_TIMEOUT_MS,
-    FFMPEG_VIDEO_CRF,
-    FFMPEG_VIDEO_PRESET,
     FFMPEG_OUTPUT_DIR
 } from "../config/ffmpeg.config.js";
 import {
@@ -22,6 +19,11 @@ import {
 } from "../config/hls.config.js";
 import { runFFmpeg, runFFprobe } from "../utils/processRunner.js";
 import { getVideoMetadata } from "./ffmpeg.service.js";
+import {
+    encodeWithFallback,
+    getVideoEncoderArguments,
+    selectVideoEncoder
+} from "./ffmpegEncoder.service.js";
 
 const safeReadPlaylist = async (filePath) => {
     const content = await readFile(filePath, "utf8");
@@ -87,7 +89,9 @@ export const generateHls = async (
     {
         resolutions,
         signal,
-        timeoutMs = FFMPEG_TIMEOUT_MS
+        timeoutMs = FFMPEG_TIMEOUT_MS,
+        encoderMode,
+        allowCpuFallback
     } = {}
 ) => {
     if (
@@ -138,6 +142,11 @@ export const generateHls = async (
                     - FFMPEG_RESOLUTIONS[right].height
             )[0]];
 
+        const encoder = await selectVideoEncoder({
+            mode: encoderMode,
+            allowCpuFallback
+        });
+
         for (const resolution of selectedResolutions) {
             const bounds = FFMPEG_RESOLUTIONS[resolution];
             const dimensions = calculateDimensions(sourceMetadata, bounds);
@@ -146,36 +155,45 @@ export const generateHls = async (
             const playlistPath = join(variantDirectory, "index.m3u8");
             const segmentPattern = join(variantDirectory, "segment-%05d.ts");
 
-            await runFFmpeg([
-                "-nostdin",
-                "-hide_banner",
-                "-v", "error",
-                "-autorotate",
-                "-i", sourcePath,
-                "-map", "0:v:0",
-                "-map", "0:a?",
-                "-vf",
-                `scale=${dimensions.width}:${dimensions.height}`,
-                "-c:v", "libx264",
-                "-preset", FFMPEG_VIDEO_PRESET,
-                "-crf", String(FFMPEG_VIDEO_CRF),
-                "-threads", String(FFMPEG_THREADS),
-                "-g", String(Math.max(48, HLS_SEGMENT_DURATION_SECONDS * 24)),
-                "-keyint_min", String(Math.max(48, HLS_SEGMENT_DURATION_SECONDS * 24)),
-                "-sc_threshold", "0",
-                "-force_key_frames",
-                `expr:gte(t,n_forced*${HLS_SEGMENT_DURATION_SECONDS})`,
-                "-c:a", "aac",
-                "-b:a", "128k",
-                "-f", "hls",
-                "-hls_time", String(HLS_SEGMENT_DURATION_SECONDS),
-                "-hls_playlist_type", "vod",
-                "-hls_flags", "independent_segments",
-                "-hls_segment_filename", segmentPattern,
-                playlistPath
-            ], {
-                timeoutMs,
-                signal
+            await encodeWithFallback({
+                codec: encoder.codec,
+                mode: encoderMode,
+                allowCpuFallback,
+                run: async (codec) => {
+                    if (codec === "libx264" && encoder.codec === "h264_nvenc") {
+                        await rm(variantDirectory, {
+                            recursive: true,
+                            force: true
+                        });
+                        await mkdir(variantDirectory, { recursive: true });
+                    }
+                    return runFFmpeg([
+                        "-nostdin",
+                        "-hide_banner",
+                        "-v", "error",
+                        "-autorotate",
+                        "-i", sourcePath,
+                        "-map", "0:v:0",
+                        "-map", "0:a?",
+                        "-vf",
+                        `scale=${dimensions.width}:${dimensions.height}`,
+                        ...getVideoEncoderArguments(codec),
+                        "-g", String(Math.max(48, HLS_SEGMENT_DURATION_SECONDS * 24)),
+                        "-keyint_min", String(Math.max(48, HLS_SEGMENT_DURATION_SECONDS * 24)),
+                        "-sc_threshold", "0",
+                        "-force_key_frames",
+                        `expr:gte(t,n_forced*${HLS_SEGMENT_DURATION_SECONDS})`,
+                        "-f", "hls",
+                        "-hls_time", String(HLS_SEGMENT_DURATION_SECONDS),
+                        "-hls_playlist_type", "vod",
+                        "-hls_flags", "independent_segments",
+                        "-hls_segment_filename", segmentPattern,
+                        playlistPath
+                    ], {
+                        timeoutMs,
+                        signal
+                    });
+                }
             });
 
             const playlist = await safeReadPlaylist(playlistPath);

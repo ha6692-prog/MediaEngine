@@ -25,6 +25,9 @@ const main = async () => {
     let getVideoMetadata;
     let transcodeVideo;
     let generateThumbnail;
+    let encodeWithFallback;
+    let isNvencUnavailableError;
+    let selectVideoEncoder;
     let noAudioFixture;
     let audioFixture;
     let largeFixture;
@@ -37,9 +40,11 @@ const main = async () => {
             getVideoMetadata,
             transcodeVideo,
             generateThumbnail
-        }] = await Promise.all([
+        }, { encodeWithFallback, isNvencUnavailableError, selectVideoEncoder }] =
+            await Promise.all([
             import("../src/utils/processRunner.js"),
-            import("../src/services/ffmpeg.service.js")
+            import("../src/services/ffmpeg.service.js"),
+            import("../src/services/ffmpegEncoder.service.js")
         ]);
 
         await runFFmpeg(["-version"]);
@@ -155,6 +160,115 @@ const main = async () => {
             assert.equal(metadata.hasAudio, true);
             assert.equal(metadata.width, 320);
             assert.equal(metadata.height, 240);
+        });
+
+        await recordTest("Keeps CPU encoding selectable without probing a GPU", async () => {
+            const encoder = await selectVideoEncoder({
+                mode: "cpu",
+                probe: async () => {
+                    throw new Error("CPU selection must not probe NVENC");
+                }
+            });
+            assert.deepEqual(encoder, {
+                codec: "libx264",
+                hardwareAccelerated: false
+            });
+        });
+
+        await recordTest("Falls back only when automatic or explicitly enabled", async () => {
+            const unavailableProbe = async () => ({
+                available: false,
+                error: new Error("No NVENC device")
+            });
+            const automatic = await selectVideoEncoder({
+                mode: "auto",
+                probe: unavailableProbe
+            });
+            assert.equal(automatic.codec, "libx264");
+            assert.ok(automatic.fallbackReason);
+
+            const explicitFallback = await selectVideoEncoder({
+                mode: "gpu",
+                allowCpuFallback: true,
+                probe: unavailableProbe
+            });
+            assert.equal(explicitFallback.codec, "libx264");
+            await assert.rejects(
+                selectVideoEncoder({
+                    mode: "gpu",
+                    allowCpuFallback: false,
+                    probe: unavailableProbe
+                }),
+                (error) => error.code === "NVENC_UNAVAILABLE"
+            );
+        });
+
+        await recordTest("Uses NVENC only after a successful functionality probe", async () => {
+            const encoder = await selectVideoEncoder({
+                mode: "gpu",
+                probe: async () => ({ available: true })
+            });
+            assert.deepEqual(encoder, {
+                codec: "h264_nvenc",
+                hardwareAccelerated: true
+            });
+        });
+
+        await recordTest("Falls back only for recognizable NVENC device failures", async () => {
+            assert.equal(
+                isNvencUnavailableError({
+                    stderr: "OpenEncodeSessionEx failed: unsupported device"
+                }),
+                true
+            );
+            assert.equal(
+                isNvencUnavailableError({
+                    code: "PROCESS_TIMEOUT",
+                    message: "Media process exceeded its timeout"
+                }),
+                false
+            );
+            const attemptedCodecs = [];
+            const output = await encodeWithFallback({
+                codec: "h264_nvenc",
+                mode: "auto",
+                run: async (codec) => {
+                    attemptedCodecs.push(codec);
+                    if (codec === "h264_nvenc") {
+                        const error = new Error("NVENC device unavailable");
+                        error.stderr = "OpenEncodeSessionEx failed";
+                        throw error;
+                    }
+                    return "encoded-on-cpu";
+                }
+            });
+            assert.equal(output, "encoded-on-cpu");
+            assert.deepEqual(attemptedCodecs, ["h264_nvenc", "libx264"]);
+            await assert.rejects(
+                encodeWithFallback({
+                    codec: "h264_nvenc",
+                    mode: "gpu",
+                    allowCpuFallback: false,
+                    run: async () => {
+                        const error = new Error("NVENC device unavailable");
+                        error.stderr = "OpenEncodeSessionEx failed";
+                        throw error;
+                    }
+                }),
+                /NVENC device unavailable/
+            );
+        });
+
+        await recordTest("Automatic selection transcodes to validated H.264 MP4", async () => {
+            const encoder = await selectVideoEncoder({ mode: "auto" });
+            const outputPath = await transcodeVideo(noAudioFixture, {
+                resolution: "480p",
+                encoderMode: encoder.hardwareAccelerated ? "gpu" : "cpu"
+            });
+            const metadata = await getVideoMetadata(outputPath);
+            assert.equal(metadata.codec, "h264");
+            assert.ok(metadata.container.split(",").includes("mp4"));
+            assert.equal(metadata.hasAudio, false);
         });
 
         await recordTest("Generates and probes a source-video thumbnail", async () => {

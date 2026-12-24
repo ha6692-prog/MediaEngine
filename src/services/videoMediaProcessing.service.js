@@ -196,7 +196,9 @@ export const processVideoMedia = async (
         signal,
         storage = cloudinaryStorage,
         processingVersion,
-        ownerId
+        ownerId,
+        encoderMode,
+        allowCpuFallback
     } = {}
 ) => {
     validateStorageAdapter(storage);
@@ -241,6 +243,8 @@ export const processVideoMedia = async (
             const transcodedPath = await transcodeVideo(source.path, {
                 resolution: targetResolution,
                 signal,
+                encoderMode,
+                allowCpuFallback,
                 onProgress: (progress) => onProgress?.(
                     Math.floor(
                         progressStart
@@ -287,7 +291,9 @@ export const processVideoMedia = async (
         await onProgress?.(95);
         hlsResult = await generateHls(source.path, {
             resolutions: targetResolutions,
-            signal
+            signal,
+            encoderMode,
+            allowCpuFallback
         });
         const storedHls = await storeLocalHls(
             String(video._id),

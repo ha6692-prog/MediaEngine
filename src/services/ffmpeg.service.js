@@ -7,12 +7,14 @@ import {
     FFMPEG_TARGET_RESOLUTION,
     FFMPEG_MAX_TIMEOUT_MS,
     FFMPEG_TIMEOUT_MS,
-    FFMPEG_THREADS,
-    FFMPEG_VIDEO_CRF,
-    FFMPEG_VIDEO_PRESET,
-    FFMPEG_AUDIO_BITRATE
+    FFMPEG_VIDEO_CRF
 } from "../config/ffmpeg.config.js";
 import { runFFmpeg, runFFprobe } from "../utils/processRunner.js";
+import {
+    encodeWithFallback,
+    getVideoEncoderArguments,
+    selectVideoEncoder
+} from "./ffmpegEncoder.service.js";
 
 const requireLocalFile = async (inputPath) => {
     if (
@@ -177,7 +179,9 @@ export const transcodeVideo = async (
         resolution = FFMPEG_TARGET_RESOLUTION,
         timeoutMs = FFMPEG_TIMEOUT_MS,
         signal,
-        onProgress
+        onProgress,
+        encoderMode,
+        allowCpuFallback
     } = {}
 ) => {
     if (typeof resolution !== "string") {
@@ -207,6 +211,10 @@ export const transcodeVideo = async (
         source,
         FFMPEG_RESOLUTIONS[resolution]
     );
+    const encoder = await selectVideoEncoder({
+        mode: encoderMode,
+        allowCpuFallback
+    });
     const outputDirectory = await createOutputDirectory("transcode");
     const outputPath = join(outputDirectory, "video.mp4");
     let progressBuffer = "";
@@ -238,30 +246,37 @@ export const transcodeVideo = async (
     };
 
     try {
-        await runFFmpeg(
-            [
-                "-nostdin",
-                "-hide_banner",
-                "-v", "error",
-                "-progress", "pipe:1",
-                "-nostats",
-                "-autorotate",
-                "-i", input.path,
-                "-map", "0:v:0",
-                "-map", "0:a?",
-                "-vf", `scale=${dimensions.width}:${dimensions.height}`,
-                "-c:v", "libx264",
-                "-preset", FFMPEG_VIDEO_PRESET,
-                "-crf", String(FFMPEG_VIDEO_CRF),
-                "-threads", String(FFMPEG_THREADS),
-                "-c:a", "aac",
-                "-b:a", FFMPEG_AUDIO_BITRATE,
-                "-movflags", "+faststart",
-                "-f", "mp4",
-                outputPath
-            ],
-            { timeoutMs, signal, onStdout: readProgress }
-        );
+        await encodeWithFallback({
+            codec: encoder.codec,
+            mode: encoderMode,
+            allowCpuFallback,
+            run: async (codec) => {
+                if (codec === "libx264" && encoder.codec === "h264_nvenc") {
+                    await rm(outputPath, { force: true });
+                }
+                return runFFmpeg(
+                    [
+                        "-nostdin",
+                        "-hide_banner",
+                        "-v", "error",
+                        "-progress", "pipe:1",
+                        "-nostats",
+                        "-autorotate",
+                        "-i", input.path,
+                        "-map", "0:v:0",
+                        "-map", "0:a?",
+                        "-vf", `scale=${dimensions.width}:${dimensions.height}`,
+                        ...getVideoEncoderArguments(codec, {
+                            crf: FFMPEG_VIDEO_CRF
+                        }),
+                        "-movflags", "+faststart",
+                        "-f", "mp4",
+                        outputPath
+                    ],
+                    { timeoutMs, signal, onStdout: readProgress }
+                );
+            }
+        });
         if (lastProgress < 94) await onProgress?.(94);
         await assertGeneratedFile(outputPath);
 

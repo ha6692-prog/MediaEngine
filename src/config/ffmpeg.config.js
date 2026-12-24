@@ -23,6 +23,21 @@ const ENCODER_PRESETS = new Set([
     "slower",
     "veryslow"
 ]);
+const encoderMode = process.env.FFMPEG_ENCODER_MODE?.trim().toLowerCase()
+    || "cpu";
+if (!["cpu", "gpu", "auto"].includes(encoderMode)) {
+    throw new TypeError("FFMPEG_ENCODER_MODE must be cpu, gpu, or auto");
+}
+const gpuFallbackValue = process.env.FFMPEG_GPU_FALLBACK?.trim().toLowerCase()
+    || "false";
+if (!["true", "false"].includes(gpuFallbackValue)) {
+    throw new TypeError("FFMPEG_GPU_FALLBACK must be true or false");
+}
+const nvencPreset = process.env.FFMPEG_NVENC_PRESET?.trim().toLowerCase()
+    || "p4";
+if (!/^p[1-7]$/.test(nvencPreset)) {
+    throw new TypeError("FFMPEG_NVENC_PRESET must be from p1 to p7");
+}
 
 const parseExecutablePath = (value, name, executableName) => {
     const executable = value?.trim() || executableName;
@@ -132,3 +147,6 @@ export const FFMPEG_MAX_TIMEOUT_MS = MAX_TIMEOUT_MS;
 export const FFMPEG_VIDEO_CRF = videoCrf;
 export const FFMPEG_VIDEO_PRESET = videoPreset;
 export const FFMPEG_AUDIO_BITRATE = audioBitrateValue;
+export const FFMPEG_ENCODER_MODE = encoderMode;
+export const FFMPEG_GPU_FALLBACK = gpuFallbackValue === "true";
+export const FFMPEG_NVENC_PRESET = nvencPreset;

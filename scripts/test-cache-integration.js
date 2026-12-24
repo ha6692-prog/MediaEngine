@@ -7,10 +7,10 @@ import { once } from "node:events";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import net from "node:net";
-import tls from "node:tls";
 import jwt from "jsonwebtoken";
 import mongoose from "mongoose";
 import { createClient } from "redis";
+import { RedisTcpProxy } from "./helpers/redis-tcp-proxy.js";
 
 const TEST_DATABASE_NAME = "mediaengine_stage20_cache_tests";
 const EXPECTED_USER_COUNT = 100;
@@ -23,6 +23,7 @@ const DEFAULT_FEED_FILTERS = {
 };
 const TESTS = [
     "Default listing returns MISS then HIT",
+    "Cursor pages use the versioned Redis cache",
     "Non-cacheable pagination and search return BYPASS",
     "Cache keys use the isolated test database namespace",
     "Cache entries expire at their TTL",
@@ -53,82 +54,6 @@ const listenOnRandomPort = async (server) => {
 
     return port;
 };
-
-class RedisTcpProxy {
-    constructor(upstreamUrl) {
-        this.upstream = new URL(upstreamUrl);
-        this.available = true;
-        this.connections = new Set();
-        this.server = net.createServer((client) => this.handle(client));
-    }
-
-    async start() {
-        this.port = await listenOnRandomPort(this.server);
-        await new Promise((resolvePromise, reject) => {
-            this.server.once("error", reject);
-            this.server.listen(this.port, "127.0.0.1", resolvePromise);
-        });
-
-        const proxyUrl = new URL(this.upstream);
-        proxyUrl.protocol = "redis:";
-        proxyUrl.hostname = "127.0.0.1";
-        proxyUrl.port = String(this.port);
-        proxyUrl.hash = "";
-        this.url = proxyUrl.toString();
-    }
-
-    handle(client) {
-        if (!this.available) {
-            client.destroy();
-            return;
-        }
-
-        const host = this.upstream.hostname.replace(/^\[|\]$/g, "");
-        const port = Number(
-            this.upstream.port
-            || (this.upstream.protocol === "rediss:" ? 6380 : 6379)
-        );
-        const backend = this.upstream.protocol === "rediss:"
-            ? tls.connect({
-                host,
-                port,
-                servername: host
-            })
-            : net.connect({ host, port });
-        const connection = { client, backend };
-        this.connections.add(connection);
-
-        const cleanup = () => {
-            this.connections.delete(connection);
-            client.destroy();
-            backend.destroy();
-        };
-
-        client.on("error", () => backend.destroy());
-        backend.on("error", () => client.destroy());
-        client.once("close", cleanup);
-        backend.once("close", cleanup);
-        client.pipe(backend);
-        backend.pipe(client);
-    }
-
-    setAvailable(available) {
-        this.available = available;
-        if (!available) {
-            for (const { client, backend } of this.connections) {
-                client.destroy();
-                backend.destroy();
-            }
-        }
-    }
-
-    async close() {
-        this.setAvailable(false);
-        if (this.server.listening) {
-            await new Promise((resolvePromise) => this.server.close(resolvePromise));
-        }
-    }
-}
 
 const requestJson = async (baseUrl, path, options = {}) => {
     const response = await fetch(`${baseUrl}${path}`, {
@@ -165,6 +90,8 @@ const startApiProcess = async (redisUrl) => {
             MONGODB_DB_NAME: TEST_DATABASE_NAME,
             PORT: String(port),
             REDIS_ENABLED: "true",
+            CACHE_REDIS_URL: redisUrl,
+            QUEUE_REDIS_URL: redisUrl,
             REDIS_URL: redisUrl
         },
         stdio: ["ignore", "pipe", "pipe"]
@@ -236,11 +163,13 @@ const main = async () => {
     let apiStartupError;
     let cacheVersionAtStart;
     let expectedDefaultListKey;
+    let expectedCursorListKey;
     let cachedBaseline;
     let uncachedDuringOutage;
     let cachedAfterRecovery;
     let ttlTestKey;
     let mutationSnapshot;
+    let startupCacheGeneration = 0;
     let benchmarkDatabaseConnected = false;
     let fixtureUserIds = [];
     let fixtureVideoIds = [];
@@ -365,17 +294,42 @@ const main = async () => {
         }
 
         if (redisReady) {
-            cacheVersionAtStart = await redisControl.incr(
+            startupCacheGeneration = await redisControl.incr(
                 cacheKeys.VIDEO_LIST_CACHE_VERSION_KEY
-            );
-            expectedDefaultListKey = cacheKeys.videoListCacheKey(
-                DEFAULT_FEED_FILTERS,
-                cacheVersionAtStart
             );
         }
 
         try {
             api = await startApiProcess(proxy.url);
+            if (redisReady && api) {
+                const deadline = Date.now() + 10_000;
+                let currentGeneration = startupCacheGeneration;
+                while (
+                    currentGeneration <= startupCacheGeneration
+                    && Date.now() < deadline
+                ) {
+                    await new Promise((resolve) => setTimeout(resolve, 25));
+                    currentGeneration = Number(
+                        await redisControl.get(
+                            cacheKeys.VIDEO_LIST_CACHE_VERSION_KEY
+                        )
+                    );
+                }
+                if (currentGeneration <= startupCacheGeneration) {
+                    throw new Error(
+                        "API cache Redis connection did not complete startup"
+                    );
+                }
+                cacheVersionAtStart = Number(
+                    await redisControl.get(
+                        cacheKeys.VIDEO_LIST_CACHE_VERSION_KEY
+                    )
+                );
+                expectedDefaultListKey = cacheKeys.videoListCacheKey(
+                    DEFAULT_FEED_FILTERS,
+                    cacheVersionAtStart
+                );
+            }
         } catch (error) {
             apiStartupError = error.message;
         }
@@ -407,6 +361,45 @@ const main = async () => {
 
     await recordTest(TESTS[1], async () => {
         requireApi();
+        requireRedis();
+        const { createCursorScope } =
+            await import("../src/utils/cursorPagination.js");
+        const scope = createCursorScope({
+            resource: "public-videos",
+            filter: {
+                isPublished: true,
+                query: null,
+                owner: null
+            },
+            sort: { createdAt: -1, _id: -1 }
+        });
+        const path = "/videos?pagination=cursor&limit=10";
+        const first = await requestJson(api.baseUrl, path);
+        assert.equal(first.status, 200);
+        assert.equal(first.cache, "MISS");
+        assert.ok(first.body.data.pagination.nextCursor);
+        const second = await requestJson(api.baseUrl, path);
+        assert.equal(second.status, 200);
+        assert.equal(second.cache, "HIT");
+        assert.deepEqual(first.body.data, second.body.data);
+
+        const version = Number(
+            await redisControl.get(cacheKeys.VIDEO_LIST_CACHE_VERSION_KEY)
+        );
+        expectedCursorListKey = cacheKeys.videoListCacheKey({
+            mode: "cursor",
+            limit: 10,
+            cursor: null,
+            scope
+        }, version);
+        const serialized = await redisControl.get(expectedCursorListKey);
+        assert.ok(serialized, "Cursor page was not stored under its versioned key");
+        const parsed = JSON.parse(serialized);
+        assert.deepEqual(parsed.value, first.body.data);
+    });
+
+    await recordTest(TESTS[2], async () => {
+        requireApi();
         const pageTwo = await requestJson(api.baseUrl, "/videos?page=2&limit=10");
         const search = await requestJson(
             api.baseUrl,
@@ -418,7 +411,7 @@ const main = async () => {
         assert.equal(search.cache, "BYPASS");
     });
 
-    await recordTest(TESTS[2], async () => {
+    await recordTest(TESTS[3], async () => {
         requireRedis();
         const expectedNamespace = `mediaengine:${TEST_DATABASE_NAME}`;
         assert.equal(
@@ -437,10 +430,14 @@ const main = async () => {
         assert.ok(cachedBaseline, "The default listing was not cached");
         const stored = await redisControl.get(expectedDefaultListKey);
         assert.ok(stored, "Default listing was not stored under its namespaced key");
-        assert.deepEqual(JSON.parse(stored), cachedBaseline.body.data);
+        const parsed = JSON.parse(stored);
+        const storedValue = parsed.__mediaengineCacheEnvelope === 1
+            ? parsed.value
+            : parsed;
+        assert.deepEqual(storedValue, cachedBaseline.body.data);
     });
 
-    await recordTest(TESTS[3], async () => {
+    await recordTest(TESTS[4], async () => {
         requireRedis();
         ttlTestKey = cacheKeys.videoListCacheKey(
             { integrationTtlTest: randomUUID() },
@@ -453,7 +450,7 @@ const main = async () => {
         assert.equal(await redisControl.get(ttlTestKey), null);
     });
 
-    await recordTest(TESTS[4], async () => {
+    await recordTest(TESTS[5], async () => {
         requireApi();
         requireRedis();
         assert.ok(cachedBaseline?.body?.data?.videos?.length);
@@ -514,7 +511,7 @@ const main = async () => {
         }
     });
 
-    await recordTest(TESTS[5], async () => {
+    await recordTest(TESTS[6], async () => {
         requireApi();
         requireReady(proxy, "Redis outage proxy is unavailable");
         proxy.setAvailable(false);
@@ -532,7 +529,7 @@ const main = async () => {
         uncachedDuringOutage = response;
     });
 
-    await recordTest(TESTS[6], async () => {
+    await recordTest(TESTS[7], async () => {
         requireApi();
         requireRedis();
         requireReady(proxy, "Redis recovery proxy is unavailable");
@@ -563,7 +560,7 @@ const main = async () => {
         cachedAfterRecovery = hit;
     });
 
-    await recordTest(TESTS[7], async () => {
+    await recordTest(TESTS[8], async () => {
         assert.ok(uncachedDuringOutage, "No uncached response was captured");
         assert.ok(cachedAfterRecovery, "No recovered cached response was captured");
         assert.deepEqual(

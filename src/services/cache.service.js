@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import {
     redisClient,
     isRedisReady,
@@ -11,6 +12,21 @@ import { childLogger } from "../utils/logger.js";
 import { recordCacheOperation } from "../utils/metrics.js";
 
 const cacheLogger = childLogger({ component: "cache" });
+const CACHE_ENVELOPE_MARKER = "__mediaengineCacheEnvelope";
+const localRefreshes = new Map();
+const releaseLockScript = [
+    'if redis.call("GET", KEYS[1]) == ARGV[1] then',
+    '  return redis.call("DEL", KEYS[1])',
+    "end",
+    "return 0"
+].join("\n");
+const writeOwnedEntryScript = [
+    'if redis.call("GET", KEYS[1]) == ARGV[1] then',
+    '  redis.call("SET", KEYS[2], ARGV[2], "EX", ARGV[3])',
+    "  return 1",
+    "end",
+    "return 0"
+].join("\n");
 
 const boundedRedisCommand = async (operation) => {
     let timeout;
@@ -29,45 +45,120 @@ const boundedRedisCommand = async (operation) => {
     }
 };
 
-const getCache = async (key) => {
-    if (!isRedisReady()) {
-        recordCacheOperation("bypass");
-        return null;
+const validateTtl = (ttlSeconds, name = "Cache TTL") => {
+    if (!Number.isSafeInteger(ttlSeconds) || ttlSeconds < 1 || ttlSeconds > 86_400) {
+        throw new RangeError(`${name} must be an integer from 1 to 86400`);
     }
+};
 
+const getJitteredTtl = (ttlSeconds, jitterRatio) => {
+    if (
+        typeof jitterRatio !== "number"
+        || !Number.isFinite(jitterRatio)
+        || jitterRatio < 0
+        || jitterRatio > 0.5
+    ) {
+        throw new RangeError("TTL jitter ratio must be between 0 and 0.5");
+    }
+    const spread = Math.floor(ttlSeconds * jitterRatio);
+    if (spread === 0) return ttlSeconds;
+    return Math.max(
+        1,
+        ttlSeconds - spread + Math.floor(Math.random() * (spread * 2 + 1))
+    );
+};
+
+const decodeCacheValue = (serialized) => {
+    const value = JSON.parse(serialized);
+    if (
+        value
+        && typeof value === "object"
+        && value[CACHE_ENVELOPE_MARKER] === 1
+        && Object.hasOwn(value, "value")
+        && Number.isFinite(value.freshUntil)
+        && Number.isFinite(value.staleUntil)
+    ) {
+        return {
+            found: true,
+            value: value.value,
+            freshUntil: value.freshUntil,
+            staleUntil: value.staleUntil,
+            negative: value.negative === true,
+            envelope: true
+        };
+    }
+    return {
+        found: true,
+        value,
+        freshUntil: Number.POSITIVE_INFINITY,
+        staleUntil: Number.POSITIVE_INFINITY,
+        negative: false,
+        envelope: false
+    };
+};
+
+const readCacheEntry = async (key, { recordOperation = true } = {}) => {
+    if (!isRedisReady()) {
+        if (recordOperation) recordCacheOperation("bypass");
+        return { found: false, unavailable: true };
+    }
     try {
-        const data = await boundedRedisCommand(() => redisClient.get(key));
-
-        if (data === null) {
-            recordCacheOperation("miss");
-            return null;
+        const serialized = await boundedRedisCommand(
+            () => redisClient.get(key)
+        );
+        if (serialized === null) {
+            if (recordOperation) recordCacheOperation("miss");
+            return { found: false };
         }
-        recordCacheOperation("hit");
-        return JSON.parse(data);
+        const entry = decodeCacheValue(serialized);
+        const now = Date.now();
+        if (now < entry.freshUntil) {
+            if (recordOperation) {
+                recordCacheOperation(entry.negative ? "negative_hit" : "hit");
+            }
+            return { ...entry, fresh: true, stale: false };
+        }
+        if (now < entry.staleUntil) {
+            if (recordOperation) recordCacheOperation("stale_hit");
+            return { ...entry, fresh: false, stale: true };
+        }
+        if (recordOperation) recordCacheOperation("miss");
+        return { found: false };
     } catch (error) {
-        recordCacheOperation("bypass");
+        if (recordOperation) recordCacheOperation("bypass");
         cacheLogger.warn({
             errorCode: error?.code,
             event: "cache_read_failed"
         }, "Cache read failed");
-        return null;
+        return { found: false, unavailable: true };
     }
 };
 
-const setCache = async (key, value, ttlSeconds = 30) => {
-    if (!Number.isSafeInteger(ttlSeconds) || ttlSeconds < 1) {
-        throw new RangeError("Cache TTL must be a positive integer");
+const getCache = async (key) => {
+    const entry = await readCacheEntry(key);
+    return entry.found ? entry.value : null;
+};
+
+const setCache = async (
+    key,
+    value,
+    ttlSeconds = 30,
+    { jitterRatio = 0.1 } = {}
+) => {
+    validateTtl(ttlSeconds);
+    const ttl = getJitteredTtl(ttlSeconds, jitterRatio);
+    if (!isRedisReady()) {
+        recordCacheOperation("bypass");
+        return false;
     }
-    if (!isRedisReady()) return false;
 
     try {
         const data = JSON.stringify(value);
         if (data === undefined) {
             throw new TypeError("Cache value must be JSON serializable");
         }
-
         await boundedRedisCommand(
-            () => redisClient.set(key, data, { EX: ttlSeconds })
+            () => redisClient.set(key, data, { EX: ttl })
         );
         return true;
     } catch (error) {
@@ -80,7 +171,10 @@ const setCache = async (key, value, ttlSeconds = 30) => {
 };
 
 const deleteCache = async (key) => {
-    if (!isRedisReady()) return false;
+    if (!isRedisReady()) {
+        recordCacheOperation("bypass");
+        return false;
+    }
 
     try {
         await boundedRedisCommand(() => redisClient.del(key));
@@ -95,7 +189,10 @@ const deleteCache = async (key) => {
 };
 
 const getCacheVersion = async (key) => {
-    if (!isRedisReady()) return null;
+    if (!isRedisReady()) {
+        recordCacheOperation("bypass");
+        return null;
+    }
 
     try {
         const data = await boundedRedisCommand(() => redisClient.get(key));
@@ -103,12 +200,14 @@ const getCacheVersion = async (key) => {
 
         const version = JSON.parse(data);
         if (!Number.isSafeInteger(version) || version < 0) {
-            console.warn("Invalid cache version; bypassing cache");
+            cacheLogger.warn({
+                event: "cache_version_invalid"
+            }, "Invalid cache version; bypassing cache");
             return null;
         }
-
         return version;
     } catch (error) {
+        recordCacheOperation("bypass");
         cacheLogger.warn({
             errorCode: error?.code,
             event: "cache_version_read_failed"
@@ -132,93 +231,329 @@ const incrementCacheVersion = async (key) => {
 };
 
 const invalidateVideoCaches = async (videoId) => {
-    await Promise.all([
+    const [detailInvalidated, version] = await Promise.all([
         deleteCache(videoDetailCacheKey(videoId)),
         incrementCacheVersion(VIDEO_LIST_CACHE_VERSION_KEY)
     ]);
+    return detailInvalidated && version !== null;
 };
 
-const localStampedeLocks = new Map();
+const writeOwnedEntry = async ({
+    key,
+    lockKey,
+    lockToken,
+    value,
+    ttlSeconds,
+    staleWhileRevalidateSeconds,
+    jitterRatio,
+    negative
+}) => {
+    if (!isRedisReady()) return false;
+    const freshTtl = getJitteredTtl(ttlSeconds, jitterRatio);
+    const staleTtl = negative
+        ? 0
+        : staleWhileRevalidateSeconds;
+    const envelope = {
+        [CACHE_ENVELOPE_MARKER]: 1,
+        value,
+        freshUntil: Date.now() + freshTtl * 1_000,
+        staleUntil: Date.now() + (freshTtl + staleTtl) * 1_000,
+        negative
+    };
+    const serialized = JSON.stringify(envelope);
+    const redisTtl = freshTtl + staleTtl;
+    const stored = await boundedRedisCommand(() =>
+        redisClient.eval(writeOwnedEntryScript, {
+            keys: [lockKey, key],
+            arguments: [lockToken, serialized, String(redisTtl)]
+        })
+    );
+    return Number(stored) === 1;
+};
+
+const releaseOwnedLock = async (lockKey, lockToken) => {
+    if (!isRedisReady()) return;
+    try {
+        await boundedRedisCommand(() =>
+            redisClient.eval(releaseLockScript, {
+                keys: [lockKey],
+                arguments: [lockToken]
+            })
+        );
+    } catch (error) {
+        cacheLogger.warn({
+            errorCode: error?.code,
+            event: "cache_refresh_lock_release_failed"
+        }, "Cache refresh lock release failed");
+    }
+};
+
+const validateRefreshOptions = ({
+    lockTtlSeconds,
+    lockWaitMs,
+    staleWhileRevalidateSeconds,
+    cacheNullSeconds
+}) => {
+    if (
+        !Number.isSafeInteger(lockTtlSeconds)
+        || lockTtlSeconds < 1
+        || lockTtlSeconds > 60
+    ) {
+        throw new RangeError("Cache lock TTL must be an integer from 1 to 60");
+    }
+    if (
+        !Number.isSafeInteger(lockWaitMs)
+        || lockWaitMs < 0
+        || lockWaitMs > 30_000
+    ) {
+        throw new RangeError("Cache lock wait must be from 0 to 30000 ms");
+    }
+    if (
+        !Number.isSafeInteger(staleWhileRevalidateSeconds)
+        || staleWhileRevalidateSeconds < 0
+        || staleWhileRevalidateSeconds > 86_400
+    ) {
+        throw new RangeError(
+            "Stale cache lifetime must be an integer from 0 to 86400"
+        );
+    }
+    if (
+        cacheNullSeconds !== undefined
+        && (!Number.isSafeInteger(cacheNullSeconds)
+            || cacheNullSeconds < 1
+            || cacheNullSeconds > 300)
+    ) {
+        throw new RangeError(
+            "Negative cache TTL must be an integer from 1 to 300"
+        );
+    }
+};
 
 const getOrSetCache = async (
     key,
     loader,
     ttlSeconds = 30,
-    { lockTtlSeconds = 5 } = {}
+    {
+        lockTtlSeconds = 5,
+        lockWaitMs = 1_000,
+        staleWhileRevalidateSeconds = 0,
+        cacheNullSeconds,
+        jitterRatio = 0.1
+    } = {}
 ) => {
-    const cached = await getCache(key);
-    if (cached !== null) {
-        return { value: cached, cacheStatus: "HIT" };
-    }
+    validateTtl(ttlSeconds);
+    validateRefreshOptions({
+        lockTtlSeconds,
+        lockWaitMs,
+        staleWhileRevalidateSeconds,
+        cacheNullSeconds
+    });
+    getJitteredTtl(ttlSeconds, jitterRatio);
     if (typeof loader !== "function") {
         throw new TypeError("Cache loader must be a function");
     }
 
-    const existingLocalLoad = localStampedeLocks.get(key);
-    if (existingLocalLoad) {
+    const initial = await readCacheEntry(key);
+    if (initial.found && initial.fresh) {
         return {
-            value: await existingLocalLoad,
-            cacheStatus: "COALESCED"
+            value: initial.value,
+            cacheStatus: initial.negative ? "NEGATIVE_HIT" : "HIT"
         };
     }
-
-    let resolveLocalLoad;
-    let rejectLocalLoad;
-    const localLoadPromise = new Promise((resolve, reject) => {
-        resolveLocalLoad = resolve;
-        rejectLocalLoad = reject;
-    });
-    localStampedeLocks.set(key, localLoadPromise);
-
-    let redisLockAcquired = false;
-    if (isRedisReady()) {
-        try {
-            redisLockAcquired = await boundedRedisCommand(
-                () => redisClient.set(
-                    `${key}:lock`,
-                    "1",
-                    { EX: lockTtlSeconds, NX: true }
-                )
-            ) === "OK";
-        } catch (error) {
-            console.error("Cache stampede lock failed:", error.message);
-        }
+    if (
+        initial.found
+        && initial.stale
+        && initial.value !== null
+        && staleWhileRevalidateSeconds > 0
+    ) {
+        startBackgroundRefresh(key, loader, ttlSeconds, {
+            lockTtlSeconds,
+            lockWaitMs,
+            staleWhileRevalidateSeconds,
+            cacheNullSeconds,
+            jitterRatio
+        });
+        return { value: initial.value, cacheStatus: "STALE" };
     }
 
-    if (!redisLockAcquired && isRedisReady()) {
-        for (let attempt = 0; attempt < 5; attempt += 1) {
-            await new Promise((resolve) => setTimeout(resolve, 25));
-            const repeatedCache = await getCache(key);
-            if (repeatedCache !== null) {
-                resolveLocalLoad(repeatedCache);
-                localStampedeLocks.delete(key);
-                return {
-                    value: repeatedCache,
-                    cacheStatus: "HIT_AFTER_WAIT"
-                };
+    const existing = localRefreshes.get(key);
+    if (existing) {
+        recordCacheOperation("contention");
+        return { value: await existing, cacheStatus: "COALESCED" };
+    }
+
+    return runRefresh(key, loader, ttlSeconds, {
+        lockTtlSeconds,
+        lockWaitMs,
+        staleWhileRevalidateSeconds,
+        cacheNullSeconds,
+        jitterRatio
+    });
+};
+
+const startBackgroundRefresh = (
+    key,
+    loader,
+    ttlSeconds,
+    options
+) => {
+    if (localRefreshes.has(key)) {
+        recordCacheOperation("contention");
+        return;
+    }
+    const refresh = runRefresh(key, loader, ttlSeconds, options, true);
+    const promise = refresh.then(({ value }) => value);
+    localRefreshes.set(key, promise);
+    promise.catch((error) => {
+        cacheLogger.warn({
+            event: "cache_background_refresh_failed",
+            errorCode: error?.code
+        }, "Background cache refresh failed");
+    }).finally(() => {
+        if (localRefreshes.get(key) === promise) {
+            localRefreshes.delete(key);
+        }
+    });
+};
+
+const runRefresh = async (
+    key,
+    loader,
+    ttlSeconds,
+    options,
+    background = false
+) => {
+    const existing = localRefreshes.get(key);
+    if (existing) {
+        recordCacheOperation("contention");
+        const value = await existing;
+        return { value, cacheStatus: "COALESCED" };
+    }
+
+    const localPromise = (async () => {
+        const lockKey = `${key}:refresh-lock`;
+        let lockToken = null;
+        if (isRedisReady()) {
+            const token = randomUUID();
+            try {
+                const acquired = await boundedRedisCommand(() =>
+                    redisClient.set(lockKey, token, {
+                        EX: options.lockTtlSeconds,
+                        NX: true
+                    })
+                );
+                if (acquired === "OK") lockToken = token;
+            } catch (error) {
+                cacheLogger.warn({
+                    errorCode: error?.code,
+                    event: "cache_refresh_lock_failed"
+                }, "Distributed cache refresh coordination failed");
+            }
+
+            if (!lockToken) {
+                recordCacheOperation("contention");
+                const deadline = Date.now() + options.lockWaitMs;
+                while (Date.now() < deadline && isRedisReady()) {
+                    await new Promise((resolve) =>
+                        setTimeout(resolve, 20 + Math.floor(Math.random() * 31))
+                    );
+                    const repeated = await readCacheEntry(key, {
+                        recordOperation: false
+                    });
+                    if (repeated.found && repeated.fresh) {
+                        return {
+                            value: repeated.value,
+                            cacheStatus: repeated.negative
+                                ? "NEGATIVE_HIT"
+                                : "HIT_AFTER_WAIT"
+                        };
+                    }
+                    if (
+                        repeated.found
+                        && repeated.stale
+                        && repeated.value !== null
+                        && options.staleWhileRevalidateSeconds > 0
+                    ) {
+                        return {
+                            value: repeated.value,
+                            cacheStatus: "STALE"
+                        };
+                    }
+
+                    try {
+                        const acquired = await boundedRedisCommand(() =>
+                            redisClient.set(lockKey, token, {
+                                EX: options.lockTtlSeconds,
+                                NX: true
+                            })
+                        );
+                        if (acquired === "OK") lockToken = token;
+                    } catch (error) {
+                        cacheLogger.warn({
+                            errorCode: error?.code,
+                            event: "cache_refresh_lock_failed"
+                        }, "Distributed cache refresh coordination failed");
+                        break;
+                    }
+                    if (lockToken) break;
+                }
             }
         }
-    }
 
-    let loadPromise;
-    try {
-        loadPromise = (async () => {
+        if (!lockToken) {
+            recordCacheOperation("db_fallback");
+            return {
+                value: await loader(),
+                cacheStatus: "BYPASS"
+            };
+        }
+
+        if (background) recordCacheOperation("refresh");
+        try {
             const value = await loader();
-            await setCache(key, value, ttlSeconds);
-            resolveLocalLoad(value);
-            return value;
-        })();
-        return {
-            value: await loadPromise,
-            cacheStatus: "MISS"
-        };
-    } catch (error) {
-        rejectLocalLoad(error);
-        throw error;
+            const negative = value === null && options.cacheNullSeconds !== undefined;
+            const entryTtl = negative ? options.cacheNullSeconds : ttlSeconds;
+            if (value !== null || negative) {
+                try {
+                    const stored = await writeOwnedEntry({
+                        key,
+                        lockKey,
+                        lockToken,
+                        value,
+                        ttlSeconds: entryTtl,
+                        staleWhileRevalidateSeconds:
+                            options.staleWhileRevalidateSeconds,
+                        jitterRatio: options.jitterRatio,
+                        negative
+                    });
+                    if (!stored) {
+                        recordCacheOperation("refresh_failure");
+                    }
+                } catch (error) {
+                    recordCacheOperation("bypass");
+                    cacheLogger.warn({
+                        errorCode: error?.code,
+                        event: "cache_refresh_write_failed"
+                    }, "Cache refresh could not be stored");
+                }
+            }
+            return { value, cacheStatus: "MISS" };
+        } catch (error) {
+            recordCacheOperation("refresh_failure");
+            throw error;
+        } finally {
+            await releaseOwnedLock(lockKey, lockToken);
+        }
+    })();
+
+    localRefreshes.set(key, localPromise.then(({ value }) => value));
+    const sharedPromise = localRefreshes.get(key);
+    sharedPromise.catch(() => {});
+    try {
+        return await localPromise;
     } finally {
-        localStampedeLocks.delete(key);
-        if (redisLockAcquired) {
-            await deleteCache(`${key}:lock`);
+        if (localRefreshes.get(key) === sharedPromise) {
+            localRefreshes.delete(key);
         }
     }
 };

@@ -25,4 +25,17 @@ assert.throws(
     /cursor must be/
 );
 
-console.log("PASS - cursor encoding, decoding and compound sort filters");
+const scope = "public-video-feed-v1";
+const scopedCursor = encodeCursor({ createdAt, _id }, scope);
+const scopedDecoded = decodeCursor(scopedCursor, scope);
+assert.equal(String(scopedDecoded._id), String(_id));
+assert.throws(
+    () => decodeCursor(scopedCursor, "different-filter"),
+    /cursor must be/
+);
+assert.throws(
+    () => decodeCursor(`${scopedCursor}!`, scope),
+    /cursor must be/
+);
+
+console.log("PASS - cursor encoding, scope binding and compound sort filters");

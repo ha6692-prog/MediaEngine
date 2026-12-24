@@ -1,4 +1,5 @@
 import { createClient } from "redis";
+import { VIDEO_LIST_CACHE_VERSION_KEY } from "../utils/cacheKeys.js";
 import { childLogger } from "../utils/logger.js";
 
 const redisLogger = childLogger({ component: "redis" });
@@ -39,6 +40,11 @@ const redisClient = createClient({
     }
 });
 
+let cacheGenerationReady = false;
+let cacheGenerationPromise = Promise.resolve();
+let reconnectPending = true;
+let generationRetryTimer;
+
 redisClient.on("error", (error) => {
     redisLogger.warn({
         event: "redis_connection_error",
@@ -46,22 +52,68 @@ redisClient.on("error", (error) => {
     }, "Redis connection error");
 });
 
+const bumpCacheGeneration = async () => {
+    if (!redisClient.isReady || !reconnectPending) return;
+
+    let timeout;
+    try {
+        await Promise.race([
+            redisClient.incr(VIDEO_LIST_CACHE_VERSION_KEY),
+            new Promise((_, reject) => {
+                timeout = setTimeout(
+                    () => reject(new Error("Redis cache generation bump timed out")),
+                    commandTimeout
+                );
+            })
+        ]);
+        reconnectPending = false;
+        cacheGenerationReady = true;
+        redisLogger.info({
+            event: "redis_cache_generation_advanced"
+        }, "Redis cache generation advanced after connection recovery");
+    } catch (error) {
+        cacheGenerationReady = false;
+        redisLogger.warn({
+            event: "redis_cache_generation_bump_failed",
+            errorCode: error?.code
+        }, "Redis cache remains bypassed until generation recovery succeeds");
+        if (redisClient.isReady && !generationRetryTimer) {
+            generationRetryTimer = setTimeout(() => {
+                generationRetryTimer = undefined;
+                cacheGenerationPromise = bumpCacheGeneration();
+            }, 1_000);
+            generationRetryTimer.unref();
+        }
+    } finally {
+        clearTimeout(timeout);
+    }
+};
+
 redisClient.on("ready", () => {
     redisLogger.info({
         event: "redis_ready"
     }, "Redis connected successfully");
+    if (reconnectPending) {
+        cacheGenerationReady = false;
+        cacheGenerationPromise = bumpCacheGeneration();
+    } else {
+        cacheGenerationReady = true;
+    }
+});
+
+redisClient.on("end", () => {
+    reconnectPending = true;
+    cacheGenerationReady = false;
 });
 
 const connectRedis = async () => {
-    if (!redisEnabled || redisClient.isOpen) {
-        return;
-    }
-
-    await redisClient.connect();
+    if (!redisEnabled) return;
+    if (!redisClient.isOpen) await redisClient.connect();
+    if (reconnectPending) await cacheGenerationPromise;
 };
 
 const isRedisReady = () => {
-    return redisEnabled && redisClient.isReady;
+    return redisEnabled && redisClient.isReady && cacheGenerationReady;
 };
 
 export {

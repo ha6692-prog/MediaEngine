@@ -15,8 +15,9 @@ const videoListCacheKey = (filters, version) => {
     return `${CACHE_NAMESPACE}:videos:list:v${version}:${filterHash}`;
 };
 
-const videoDetailCacheKey = (videoId) =>
-    `${CACHE_NAMESPACE}:videos:detail:${videoId.toLowerCase()}`;
+const videoDetailCacheKey = (videoId, version) =>
+    `${CACHE_NAMESPACE}:videos:detail:${videoId.toLowerCase()}` +
+    (version === undefined ? "" : `:v${version}`);
 
 export {
     CACHE_NAMESPACE,

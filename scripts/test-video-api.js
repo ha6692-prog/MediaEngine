@@ -14,6 +14,8 @@ const testDirectory = await mkdtemp(
     join(tmpdir(), "mediaengine-video-api-test-")
 );
 const uploadTempDirectory = join(testDirectory, "uploads");
+const cursorFixtureTitle = "CursorPaginationFixture";
+const cursorVideoIds = [];
 
 process.env.MONGODB_DB_NAME = TEST_DATABASE_NAME;
 process.env.VIDEO_PROCESSING_TEMP_DIR = uploadTempDirectory;
@@ -229,6 +231,26 @@ const main = async () => {
         processingJobId: `video-${new mongoose.Types.ObjectId()}-v1`,
         sourceVideoUrl: "https://res.cloudinary.com/stage20-test-cloud/video/upload/test/source.mp4"
     });
+    const cursorFixtureVideos = await Video.insertMany(
+        Array.from({ length: 25 }, (_, index) => ({
+            ...commonVideo,
+            title: `${cursorFixtureTitle} ${index}`,
+            description: "Published cursor pagination API fixture",
+            isPublished: true,
+            createdAt: new Date(
+                Date.UTC(2026, 11, 20, 12, 0, Math.floor(index / 5))
+            )
+        }))
+    );
+    cursorVideoIds.push(...cursorFixtureVideos.map(({ _id }) => _id));
+    const unpublishedCursorVideo = await Video.create({
+        ...commonVideo,
+        title: `${cursorFixtureTitle} unpublished`,
+        description: "Must not appear in the public cursor feed",
+        isPublished: false,
+        createdAt: new Date("2030-01-01T00:00:00.000Z")
+    });
+    cursorVideoIds.push(unpublishedCursorVideo._id);
 
     const duplicateKey = `stage20-${randomUUID()}`;
     const duplicateContent = Buffer.from("duplicate upload request fixture");
@@ -282,6 +304,7 @@ const main = async () => {
         }
         return {
             status: response.status,
+            cache: response.headers.get("x-cache"),
             body
         };
     };
@@ -347,6 +370,13 @@ const main = async () => {
         });
 
         await recordTest("Protects HLS delivery until publication and permits owners", async () => {
+            const unpublishedDetail = await request(`/${hlsOwnerVideo.id}`);
+            assert.equal(unpublishedDetail.status, 404);
+            assert.equal(unpublishedDetail.cache, "MISS");
+            const cachedUnpublishedDetail = await request(`/${hlsOwnerVideo.id}`);
+            assert.equal(cachedUnpublishedDetail.status, 404);
+            assert.equal(cachedUnpublishedDetail.cache, "HIT");
+
             const unpublishedMaster = await request(
                 `/${hlsOwnerVideo.id}/hls/master.m3u8`
             );
@@ -373,6 +403,13 @@ const main = async () => {
             });
             assert.equal(publishReady.status, 200);
 
+            const publishedDetail = await request(`/${hlsOwnerVideo.id}`);
+            assert.equal(publishedDetail.status, 200);
+            assert.equal(publishedDetail.cache, "MISS");
+            const cachedDetail = await request(`/${hlsOwnerVideo.id}`);
+            assert.equal(cachedDetail.status, 200);
+            assert.equal(cachedDetail.cache, "HIT");
+
             const publicMaster = await request(
                 `/${hlsOwnerVideo.id}/hls/master.m3u8`
             );
@@ -382,6 +419,123 @@ const main = async () => {
                 `/${hlsOwnerVideo.id}/hls/360p/index.m3u8`
             );
             assert.equal(publicMedia.status, 200);
+        });
+
+        await recordTest("Pages published videos by stable cursor without count metadata", async () => {
+            const query = encodeURIComponent(cursorFixtureTitle);
+            const expected = await Video.find({
+                isPublished: true,
+                title: { $regex: cursorFixtureTitle, $options: "i" }
+            })
+                .sort({ createdAt: -1, _id: -1 })
+                .select("_id createdAt")
+                .lean()
+                .exec();
+            const first = await request(
+                `/?pagination=cursor&limit=10&query=${query}`
+            );
+            assert.equal(first.status, 200);
+            assert.equal(first.body.data.videos.length, 10);
+            assert.equal(first.body.data.pagination.mode, "cursor");
+            assert.equal(first.body.data.pagination.hasNextPage, true);
+            assert.equal(first.body.data.pagination.totalItems, undefined);
+            assert.ok(first.body.data.pagination.nextCursor);
+            assert.ok(
+                new Set(expected.map(({ createdAt }) =>
+                    new Date(createdAt).toISOString()
+                )).size < expected.length,
+                "Fixture must include duplicate createdAt timestamps"
+            );
+
+            const offset = await request(
+                `/?page=1&limit=10&query=${query}`
+            );
+            assert.equal(offset.status, 200);
+            assert.deepEqual(
+                offset.body.data.videos.map(({ _id }) => _id),
+                first.body.data.videos.map(({ _id }) => _id)
+            );
+
+            const concurrentInsert = await Video.create({
+                ...commonVideo,
+                title: `${cursorFixtureTitle} concurrent insert`,
+                description: "Inserted after the first cursor page",
+                isPublished: true,
+                createdAt: new Date("2030-01-01T00:00:00.000Z")
+            });
+            cursorVideoIds.push(concurrentInsert._id);
+
+            const pageIds = first.body.data.videos.map(({ _id }) => _id);
+            let nextCursor = first.body.data.pagination.nextCursor;
+            while (nextCursor) {
+                const page = await request(
+                    `/?pagination=cursor&limit=10&query=${query}` +
+                    `&cursor=${encodeURIComponent(nextCursor)}`
+                );
+                assert.equal(page.status, 200);
+                pageIds.push(...page.body.data.videos.map(({ _id }) => _id));
+                nextCursor = page.body.data.pagination.nextCursor;
+            }
+
+            assert.deepEqual(
+                pageIds,
+                expected.map(({ _id }) => String(_id))
+            );
+            assert.ok(!pageIds.includes(String(concurrentInsert._id)));
+        });
+
+        await recordTest("Rejects malformed, mismatched, and incompatible cursors", async () => {
+            const query = encodeURIComponent(cursorFixtureTitle);
+            const first = await request(
+                `/?pagination=cursor&limit=10&query=${query}`
+            );
+            const cursor = first.body.data.pagination.nextCursor;
+            assert.ok(cursor);
+
+            const malformed = await request(
+                `/?pagination=cursor&query=${query}&cursor=not-valid!`
+            );
+            assert.equal(malformed.status, 400);
+
+            const mismatchedFilter = await request(
+                `/?pagination=cursor&query=DifferentFilter` +
+                `&cursor=${encodeURIComponent(cursor)}`
+            );
+            assert.equal(mismatchedFilter.status, 400);
+
+            const mismatchedSort = await request(
+                `/?pagination=cursor&sortBy=views&query=${query}` +
+                `&cursor=${encodeURIComponent(cursor)}`
+            );
+            assert.equal(mismatchedSort.status, 400);
+
+            const mixedOffset = await request(
+                `/?pagination=cursor&page=2&query=${query}`
+            );
+            assert.equal(mixedOffset.status, 400);
+        });
+
+        await recordTest("Returns empty cursor pages and excludes unpublished videos", async () => {
+            const empty = await request(
+                "/?pagination=cursor&limit=10&query=NoMatchingCursorFixture"
+            );
+            assert.equal(empty.status, 200);
+            assert.deepEqual(empty.body.data.videos, []);
+            assert.equal(empty.body.data.pagination.hasNextPage, false);
+            assert.equal(empty.body.data.pagination.nextCursor, null);
+
+            const published = await request(
+                `/?pagination=cursor&limit=100&query=${encodeURIComponent(cursorFixtureTitle)}`
+            );
+            assert.equal(published.status, 200);
+            assert.ok(
+                published.body.data.videos.every((video) => video.isPublished)
+            );
+            assert.ok(
+                published.body.data.videos.every(
+                    ({ _id }) => String(_id) !== String(unpublishedCursorVideo._id)
+                )
+            );
         });
 
         await recordTest("Retries failed processing once and protects retry ownership", async () => {
@@ -471,7 +625,8 @@ const main = async () => {
                     readyVideo._id,
                     hlsOwnerVideo._id,
                     failedVideo._id,
-                    duplicateVideo._id
+                    duplicateVideo._id,
+                    ...cursorVideoIds
                 ]
             }
         });

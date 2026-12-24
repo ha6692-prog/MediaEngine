@@ -16,17 +16,20 @@ import {
 } from "../services/cache.service.js";
 import {
     compoundBeforeCursor,
+    createCursorScope,
     decodeCursor,
     encodeCursor
 } from "../utils/cursorPagination.js";
 import {
     VIDEO_LIST_CACHE_VERSION_KEY,
+    videoDetailCacheKey,
     videoListCacheKey
 } from "../utils/cacheKeys.js";
 import {
     createAuthenticatedCloudinaryUrl,
     deleteFromCloudinary
 } from "../utils/cloudinary.js";
+import { recordCacheOperation } from "../utils/metrics.js";
 
 const publicOwnerFields = "username fullName avatar";
 const VIDEO_LIST_CACHE_TTL_SECONDS = 30;
@@ -36,6 +39,16 @@ const allowedSortFields = new Set([
     "title",
     "views"
 ]);
+const staleWhileRevalidateSeconds = 30;
+
+const cacheHeaderValue = (cacheStatus) => {
+    if (["HIT", "HIT_AFTER_WAIT", "COALESCED", "NEGATIVE_HIT"].includes(cacheStatus)) {
+        return "HIT";
+    }
+    if (cacheStatus === "STALE") return "STALE";
+    if (cacheStatus === "BYPASS") return "BYPASS";
+    return "MISS";
+};
 
 const escapeRegex = (value) => value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
@@ -129,7 +142,8 @@ export const getAllVideos = asyncHandler(async (req, res) => {
         sortBy: sortByParam = "createdAt",
         sortType: sortTypeParam = "desc",
         userId,
-        cursor: cursorParam
+        cursor: cursorParam,
+        pagination: paginationParam = "offset"
     } = req.query;
 
     const page = typeof pageParam === "string" && /^\d+$/.test(pageParam)
@@ -162,6 +176,13 @@ export const getAllVideos = asyncHandler(async (req, res) => {
         throw new ApiError(400, "sortType must be asc, desc, 1, or -1");
     }
 
+    if (
+        typeof paginationParam !== "string"
+        || !["offset", "cursor"].includes(paginationParam)
+    ) {
+        throw new ApiError(400, "pagination must be offset or cursor");
+    }
+
     if (searchParam !== undefined && typeof searchParam !== "string") {
         throw new ApiError(400, "query must be a string");
     }
@@ -172,13 +193,31 @@ export const getAllVideos = asyncHandler(async (req, res) => {
     if (userId !== undefined && !isObjectId(userId)) {
         throw new ApiError(400, "userId must be a valid MongoDB ObjectId");
     }
+
+    const useCursor = paginationParam === "cursor" || cursorParam !== undefined;
     if (cursorParam !== undefined && typeof cursorParam !== "string") {
         throw new ApiError(400, "cursor must be a valid pagination cursor");
     }
+    if (useCursor && page !== 1) {
+        throw new ApiError(400, "Cursor pagination cannot be combined with page");
+    }
+    if (
+        useCursor
+        && (
+            sortByParam !== "createdAt"
+            || !["desc", "-1"].includes(sortType)
+        )
+    ) {
+        throw new ApiError(
+            400,
+            "Cursor pagination requires createdAt descending sorting"
+        );
+    }
 
+    const normalizedSearch = searchParam?.trim() || null;
     const filter = { isPublished: true };
-    if (searchParam?.trim()) {
-        const searchExpression = new RegExp(escapeRegex(searchParam.trim()), "i");
+    if (normalizedSearch) {
+        const searchExpression = new RegExp(escapeRegex(normalizedSearch), "i");
         filter.$or = [
             { title: searchExpression },
             { description: searchExpression }
@@ -192,18 +231,18 @@ export const getAllVideos = asyncHandler(async (req, res) => {
         _id: -1
     };
     const sortDirection = sort[sortByParam];
+    const cursorScope = createCursorScope({
+        resource: "public-videos",
+        filter: {
+            isPublished: true,
+            query: normalizedSearch,
+            owner: userId?.toLowerCase() ?? null
+        },
+        sort: { createdAt: -1, _id: -1 }
+    });
     let cursor = null;
-    if (cursorParam) {
-        cursor = decodeCursor(cursorParam);
-        if (
-            sortByParam !== "createdAt"
-            || sortDirection !== -1
-        ) {
-            throw new ApiError(
-                400,
-                "Cursor pagination requires createdAt descending sorting"
-            );
-        }
+    if (cursorParam !== undefined) {
+        cursor = decodeCursor(cursorParam, cursorScope);
         filter.$and = [
             ...(filter.$and ?? []),
             compoundBeforeCursor(cursor)
@@ -218,15 +257,14 @@ export const getAllVideos = asyncHandler(async (req, res) => {
     const cacheableDefaultFeed =
         page === 1
         && limit === 10
-        && !cursorParam
-        && !searchParam?.trim()
+        && !useCursor
+        && !normalizedSearch
         && sortByParam === "createdAt"
         && sortDirection === -1
         && userId === undefined;
-    let cacheKey = null;
     let responseData;
 
-    if (cursorParam) {
+    const loadCursorPage = async () => {
         const rows = await populatePublicOwner(
             Video.find(filter)
                 .select(
@@ -243,9 +281,9 @@ export const getAllVideos = asyncHandler(async (req, res) => {
             ? encodeCursor({
                 createdAt: videos.at(-1).createdAt,
                 _id: videos.at(-1)._id
-            })
+            }, cursorScope)
             : null;
-        responseData = {
+        return {
             videos: videos.map(presentPublishedVideo),
             pagination: {
                 limit,
@@ -254,11 +292,44 @@ export const getAllVideos = asyncHandler(async (req, res) => {
                 nextCursor
             }
         };
-        res.setHeader("X-Cache", "BYPASS");
+    };
+
+    if (useCursor) {
+        const cacheableCursorFeed =
+            !normalizedSearch
+            && userId === undefined
+            && sortByParam === "createdAt"
+            && sortDirection === -1;
+        if (cacheableCursorFeed) {
+            const cacheVersion = await getCacheVersion(
+                VIDEO_LIST_CACHE_VERSION_KEY
+            );
+            if (cacheVersion !== null) {
+                const cacheKey = videoListCacheKey({
+                    mode: "cursor",
+                    limit,
+                    cursor: cursorParam ?? null,
+                    scope: cursorScope
+                }, cacheVersion);
+                const cached = await getOrSetCache(
+                    cacheKey,
+                    loadCursorPage,
+                    VIDEO_LIST_CACHE_TTL_SECONDS,
+                    { staleWhileRevalidateSeconds }
+                );
+                responseData = cached.value;
+                res.setHeader("X-Cache", cacheHeaderValue(cached.cacheStatus));
+            }
+        }
+        if (!responseData) {
+            recordCacheOperation("db_fallback");
+            responseData = await loadCursorPage();
+            res.setHeader("X-Cache", "BYPASS");
+        }
     } else if (cacheableDefaultFeed) {
         const cacheVersion = await getCacheVersion(VIDEO_LIST_CACHE_VERSION_KEY);
         if (cacheVersion !== null) {
-            cacheKey = videoListCacheKey(
+            const cacheKey = videoListCacheKey(
                 { page, limit, sortBy: sortByParam, sortDirection },
                 cacheVersion
             );
@@ -291,17 +362,20 @@ export const getAllVideos = asyncHandler(async (req, res) => {
                         }
                     };
                 },
-                VIDEO_LIST_CACHE_TTL_SECONDS
+                VIDEO_LIST_CACHE_TTL_SECONDS,
+                { staleWhileRevalidateSeconds }
             );
             responseData = cached.value;
-            res.setHeader(
-                "X-Cache",
-                cached.cacheStatus === "HIT" ? "HIT" : "MISS"
-            );
+            res.setHeader("X-Cache", cacheHeaderValue(cached.cacheStatus));
+        } else {
+            recordCacheOperation("db_fallback");
         }
     }
 
     if (!responseData) {
+        if (!cacheableDefaultFeed) {
+            recordCacheOperation("db_fallback");
+        }
         const [videos, totalVideos] = await Promise.all([
             populatePublicOwner(
                 Video.find(filter)
@@ -346,11 +420,28 @@ export const getVideoById = asyncHandler(async (req, res) => {
         throw new ApiError(400, "Invalid video ID");
     }
 
-    res.setHeader("X-Cache", "BYPASS");
-
-    const video = await populatePublicOwner(
+    const loadPublishedVideo = () => populatePublicOwner(
         Video.findOne({ _id: videoId, isPublished: true })
     ).lean().exec();
+    const cacheVersion = await getCacheVersion(VIDEO_LIST_CACHE_VERSION_KEY);
+    let video;
+    if (cacheVersion === null) {
+        recordCacheOperation("db_fallback");
+        video = await loadPublishedVideo();
+        res.setHeader("X-Cache", "BYPASS");
+    } else {
+        const cached = await getOrSetCache(
+            videoDetailCacheKey(videoId, cacheVersion),
+            loadPublishedVideo,
+            60,
+            {
+                cacheNullSeconds: 2,
+                staleWhileRevalidateSeconds
+            }
+        );
+        video = cached.value;
+        res.setHeader("X-Cache", cacheHeaderValue(cached.cacheStatus));
+    }
 
     if (!video) {
         throw new ApiError(404, "Published video not found");

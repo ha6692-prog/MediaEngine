@@ -83,7 +83,7 @@ export const createQueueProducerConnection = () =>
             maxRetriesPerRequest: 0,
             enableOfflineQueue: false,
             retryStrategy: (attempt) =>
-                attempt <= 2 ? Math.min(attempt * 100, 300) : null
+                Math.min(100 * 2 ** Math.min(attempt, 6), 5_000)
         }),
         "producer"
     );

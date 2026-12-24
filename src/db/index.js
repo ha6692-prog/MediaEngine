@@ -1,6 +1,7 @@
 import mongoose from "mongoose";
 import { DB_NAME } from "../constants.js";
 import { childLogger } from "../utils/logger.js";
+import { recordMongoCommand } from "../utils/metrics.js";
 
 const databaseLogger = childLogger({ component: "mongodb" });
 
@@ -19,8 +20,11 @@ const parseBoundedTimeout = (name, defaultValue, minimum, maximum) => {
 const connectDB = async () => {
   try {
     const dbName = process.env.MONGODB_DB_NAME?.trim() || DB_NAME;
+    const monitorCommands =
+      process.env.MONGODB_COMMAND_METRICS?.trim().toLowerCase() === "true";
     const connectionInstance = await mongoose.connect(process.env.MONGODB_URI, {
       dbName,
+      monitorCommands,
       serverSelectionTimeoutMS: parseBoundedTimeout(
         "MONGODB_SERVER_SELECTION_TIMEOUT_MS",
         5000,
@@ -41,6 +45,12 @@ const connectDB = async () => {
       ),
       bufferCommands: false
     });
+    if (monitorCommands) {
+      connectionInstance.connection.getClient().on(
+        "commandStarted",
+        ({ commandName }) => recordMongoCommand(commandName)
+      );
+    }
 
     databaseLogger.info({
       event: "mongodb_connected",

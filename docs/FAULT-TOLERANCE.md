@@ -61,5 +61,20 @@ intent. `npm run test:video-media` injects a storage failure after video
 variants have uploaded and verifies that uncommitted variants and staged HLS
 files are removed. `npm run test:fault-tolerance` checks expired-lease recovery,
 stale-owner fencing, deletion during processing, storage failure, and FFmpeg
-timeout termination. These integration tests require the configured MongoDB
-and FFmpeg; the queue integration test additionally requires Redis.
+timeout termination. `npm run test:video-worker:real` uses an actual FFmpeg
+fixture and BullMQ worker to test durable intent reconciliation, cleanup and
+retry after a partial media failure, Redis interruption during active
+processing, producer reconnection, stale-version fencing, and expired-lease
+recovery. It uses a unique MongoDB database and queue prefix plus temporary
+media directories; point it at isolated MongoDB and Redis services. It does
+not flush Redis or remove existing datasets.
+
+The producer fails queue commands promptly while Redis is unavailable, then
+reconnects in the background with capped exponential backoff. Recovery still
+depends on the durable MongoDB intent and subsequent reconciliation; this does
+not make queue submission transactional.
+
+These integration tests require configured MongoDB and FFmpeg/FFprobe; tests
+that exercise queue submission or workers additionally require reachable
+Redis. The real worker test also requires local FFmpeg encoders used by its
+synthetic fixture.

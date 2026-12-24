@@ -19,6 +19,7 @@ const main = async () => {
     });
 
     const { app } = await import("../src/app.js");
+    const { recordMongoCommand } = await import("../src/utils/metrics.js");
     const { connectRedis, redisClient } =
         await import("../src/config/redis.js");
     await connectRedis();
@@ -51,6 +52,8 @@ const main = async () => {
     };
 
     try {
+        recordMongoCommand("find");
+        recordMongoCommand("sensitive-command-name");
         const live = await request("/health/live");
         assert.equal(live.status, 200);
         assert.equal(live.body.status, "alive");
@@ -75,6 +78,10 @@ const main = async () => {
         );
         assert.match(metrics.body, /mediaengine_http_requests_total/);
         assert.match(metrics.body, /mediaengine_process_/);
+        assert.match(metrics.body, /mediaengine_mongodb_commands_total/);
+        assert.match(metrics.body, /command="find"/);
+        assert.match(metrics.body, /command="other"/);
+        assert.doesNotMatch(metrics.body, /sensitive-command-name/);
 
         const correlationId = "stage24-correlation-123";
         const correlated = await request("/", {
@@ -124,6 +131,7 @@ const main = async () => {
         console.log("PASS - liveness, readiness and protected metrics endpoints");
         console.log("PASS - request and correlation IDs are returned consistently");
         console.log("PASS - metrics include HTTP and process families");
+        console.log("PASS - MongoDB command metrics use bounded command labels");
         console.log("PASS - authorization and token values are redacted");
     } finally {
         await new Promise((resolve) => server.close(resolve));

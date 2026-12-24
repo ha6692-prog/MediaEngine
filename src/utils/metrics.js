@@ -44,6 +44,24 @@ const rateLimitedRequestsTotal = new client.Counter({
     registers: [registry]
 });
 
+const mongoCommandsTotal = new client.Counter({
+    name: "mediaengine_mongodb_commands_total",
+    help: "MongoDB commands observed by command monitoring",
+    labelNames: ["command"],
+    registers: [registry]
+});
+const mongoCommandLabels = new Set([
+    "aggregate",
+    "count",
+    "delete",
+    "distinct",
+    "find",
+    "findAndModify",
+    "getMore",
+    "insert",
+    "update"
+]);
+
 const queueJobsTotal = new client.Counter({
     name: "mediaengine_queue_jobs_total",
     help: "BullMQ job lifecycle events",
@@ -110,13 +128,30 @@ export const recordHttpRequest = ({
 };
 
 export const recordCacheOperation = (operation) => {
-    if (!["hit", "miss", "bypass"].includes(operation)) return;
+    if (![
+        "hit",
+        "miss",
+        "bypass",
+        "refresh",
+        "refresh_failure",
+        "contention",
+        "db_fallback",
+        "stale_hit",
+        "negative_hit",
+        "prewarm"
+    ].includes(operation)) return;
     cacheOperationsTotal.inc({ operation });
 };
 
 export const recordRateLimitedRequest = (policy) => {
     const boundedPolicy = String(policy).slice(0, 64);
     rateLimitedRequestsTotal.inc({ policy: boundedPolicy });
+};
+
+export const recordMongoCommand = (commandName) => {
+    mongoCommandsTotal.inc({
+        command: mongoCommandLabels.has(commandName) ? commandName : "other"
+    });
 };
 
 export const recordQueueJobEvent = (event) => {

@@ -8,6 +8,7 @@ import { Video } from "../models/video.model.js";
 import { ApiError } from "../utils/ApiError.js";
 import { ApiResponse } from "../utils/ApiResponse.js";
 import { asyncHandler } from "../utils/asyncHandler.js";
+import { getCreatorVideoPage } from "../services/dashboardAggregation.service.js";
 
 const dashboardVideoProjection = {
     _id: 1,
@@ -185,31 +186,19 @@ export const getCreatorStats = asyncHandler(async (req, res) => {
 
 export const getCreatorVideos = asyncHandler(async (req, res) => {
     const { page, limit, skip } = parsePagination(req.query);
-    const [dashboard] = await Video.aggregate([
-        { $match: { owner: new mongoose.Types.ObjectId(req.user._id) } },
-        {
-            $facet: {
-                videos: [
-                    { $sort: { createdAt: -1, _id: -1 } },
-                    { $skip: skip },
-                    { $limit: limit },
-                    ...engagementLookupStages(),
-                    ...addEngagementCountFields(),
-                    { $project: dashboardVideoProjection }
-                ],
-                metadata: [{ $count: "totalVideos" }]
-            }
-        }
-    ]).exec();
-
-    const totalVideos = dashboard?.metadata[0]?.totalVideos ?? 0;
+    const dashboard = await getCreatorVideoPage({
+        creatorId: new mongoose.Types.ObjectId(req.user._id),
+        skip,
+        limit
+    });
+    const totalVideos = dashboard.totalVideos;
     const totalPages = Math.ceil(totalVideos / limit);
 
     return res.status(200).json(
         new ApiResponse(
             200,
             {
-                videos: dashboard?.videos ?? [],
+                videos: dashboard.videos,
                 pagination: {
                     page,
                     limit,
